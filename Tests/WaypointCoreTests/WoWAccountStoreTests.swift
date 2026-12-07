@@ -336,3 +336,33 @@ private let us1 = WoWAccountScope(owner: "1", uid: "wow", region: .us)
     store.select(wow2, owner: "111", uid: "wow", region: .eu)
     #expect(!store.defersToBattleNet(for: a, uid: "wow", region: .eu))
 }
+
+
+@Test func forkWoWChoicesMigrateOnceWithEditionOverrides() throws {
+    try withDefaults { defaults in
+        defaults.set(Data("""
+        {"entries":[
+          {"owner":"1","uid":"*","region":"us","choice":{"accountID":"101","name":"WoW1","region":"us"}},
+          {"owner":"1","uid":"wowf","region":"us","choice":{"accountID":"102","name":"WoW2","region":"us"}},
+          {"owner":"2","uid":"wow","region":"eu","choice":{"accountID":"102","name":"WoW2","region":"us"}}
+        ]}
+        """.utf8), forKey: "gameAccountSelections")
+        defaults.set(Data("""
+        {"entries":[
+          {"owner":"1","region":"us","accounts":[{"accountID":"101","name":"WoW1","region":"us"},
+                                                {"accountID":"102","name":"WoW2","region":"us"}]},
+          {"owner":"2","region":"us","accounts":[]}
+        ]}
+        """.utf8), forKey: "gameAccountCatalogs")
+
+        var store = WoWAccountStore.load(from: defaults, importForkChoices: true)
+        #expect(store.selected(owner: "1", uid: "wow", region: .us) == wow1)
+        #expect(store.selected(owner: "1", uid: "wowf", region: .us) == wow2)
+        #expect(store.selected(owner: "2", uid: "wow", region: .eu) == nil)
+        #expect(store.cachedAccounts(owner: "1", region: .us) == [wow1, wow2])
+        #expect(store.hasCatalog(owner: "2", region: .us))
+        store.select(nil, owner: "1", uid: "wowf", region: .us)
+        store.save(to: defaults)
+        #expect(WoWAccountStore.load(from: defaults, importForkChoices: true).selected(owner: "1", uid: "wowf", region: .us) == nil)
+    }
+}

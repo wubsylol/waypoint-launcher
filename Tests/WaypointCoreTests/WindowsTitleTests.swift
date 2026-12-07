@@ -147,9 +147,9 @@ private func windowsFixture(_ title: WindowsTitle) throws -> Data {
 }
 
 @Test func namesSayWindowsAndKeepTheBackendForTooltips() {
-    #expect(WindowsTitle.overwatch.product.displayName(on: .windows) == "Overwatch (Windows · Preview)")
-    #expect(WindowsTitle.diabloIV.product.displayName(on: .windows) == "Diablo IV (Windows · Preview)")
-    #expect(WindowsTitle.diabloII.product.displayName(on: .windows) == "Diablo II: Resurrected (Windows · Preview)")
+    #expect(WindowsTitle.overwatch.product.displayName(on: .windows) == "Overwatch (Windows)")
+    #expect(WindowsTitle.diabloIV.product.displayName(on: .windows) == "Diablo IV (Windows)")
+    #expect(WindowsTitle.diabloII.product.displayName(on: .windows) == "Diablo II: Resurrected (Windows)")
     #expect(WindowsTitle.heroes.product.displayName(on: .windows) == "Heroes of the Storm (Windows)")
     #expect(WindowsTitle.heroes.backendDescription == "Runs with Wine and DXMT.")
     for title in WindowsTitle.allCases where title != .heroes {

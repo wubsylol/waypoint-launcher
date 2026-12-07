@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppAppearance.apply()
         appUpdater.prepareForRestart = { [weak model] in await model?.prepareToQuit() ?? true }
         NSApp.mainMenu = MainMenu.make(for: self)
         menuBarItem = MenuBarItem(model: model, appUpdater: appUpdater)
@@ -107,9 +108,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: Library window
 
+    @objc func toggleLibrary(_ sender: Any?) {
+        if let window = libraryWindow, window.isVisible, !window.isMiniaturized, !NSApp.isHidden {
+            window.performClose(sender)
+        } else {
+            showLibrary(sender)
+        }
+    }
+
     @objc func showLibrary(_ sender: Any?) {
         let window = libraryWindow ?? makeLibraryWindow()
         libraryWindow = window
+        backgroundServices.setLibraryOpen(true)
         NSApp.bringToFront()
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
@@ -151,13 +161,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.isReleasedWhenClosed = false
         if settingsWindow == nil { window.center() }
         settingsWindow = window
+        window.delegate = self
+        backgroundServices.setSettingsOpen(true)
         NSApp.bringToFront()
         window.makeKeyAndOrderFront(nil)
     }
 
     /// A closed library is let go, views and all; reopening builds a new one.
     func windowWillClose(_ notification: Notification) {
-        if notification.object as? NSWindow === libraryWindow { libraryWindow = nil }
+        if notification.object as? NSWindow === libraryWindow {
+            libraryWindow = nil
+            backgroundServices.setLibraryOpen(false)
+        } else if notification.object as? NSWindow === settingsWindow {
+            backgroundServices.setSettingsOpen(false)
+        }
     }
 
     // MARK: Commands

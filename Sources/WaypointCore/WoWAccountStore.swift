@@ -200,14 +200,80 @@ public struct WoWAccountStore: Equatable, Sendable {
 
     /// Entries that don't read back or fail the usual checks are dropped
     /// (automatic); unreadable data as a whole loads as empty.
-    public static func load(from defaults: UserDefaults = .standard) -> Self {
-        guard let data = defaults.data(forKey: defaultsKey), data.count <= maxBytes,
+    public static func load(from defaults: UserDefaults = .standard, importForkChoices: Bool = false) -> Self {
+        guard let data = defaults.data(forKey: defaultsKey) else {
+            guard importForkChoices, defaults.object(forKey: defaultsKey) == nil else { return Self() }
+            return migrateForkChoices(from: defaults)
+        }
+        guard data.count <= maxBytes,
               let decoded = try? JSONDecoder().decode(Loaded.self, from: data)
         else { return Self() }
         // Re-insert through the same checks as fresh input.
         var store = Self()
         for c in decoded.catalogs.compactMap(\.value) { store.cache(c.accounts, owner: c.owner, region: c.region) }
         for s in decoded.selections.compactMap(\.value) { store.select(s.account, owner: s.owner, uid: s.uid, region: s.region) }
+        return store
+    }
+
+    // Fork builds stored the choices and catalogs under separate keys. Import
+    // once, so clearing a choice in the current UI cannot resurrect it later.
+    private static func migrateForkChoices(from defaults: UserDefaults) -> Self {
+        struct LegacyAccount: Decodable {
+            let accountID: String
+            let name: String
+            let region: String
+
+            func account(in region: Region) -> WoWGameAccount? {
+                guard self.region == region.rawValue, let id = UInt64(accountID), id > 0 else { return nil }
+                let account = WoWGameAccount(id: accountID, name: name)
+                return account.isValid ? account : nil
+            }
+        }
+        struct Selection: Decodable {
+            let owner: String
+            let uid: String
+            let region: Region
+            let choice: LegacyAccount
+        }
+        struct Catalog: Decodable {
+            let owner: String
+            let region: Region
+            let accounts: [LegacyAccount]
+        }
+        struct Entries<Entry: Decodable>: Decodable { let entries: [Entry] }
+
+        func read<Entry: Decodable>(_ key: String) -> [Entry]? {
+            guard let data = defaults.data(forKey: key), data.count <= maxBytes else { return nil }
+            return try? JSONDecoder().decode(Entries<Entry>.self, from: data).entries
+        }
+
+        var store = Self()
+        let selections: [Selection]? = read("gameAccountSelections")
+        let catalogs: [Catalog]? = read("gameAccountCatalogs")
+        guard selections != nil || catalogs != nil else { return store }
+        for catalog in (catalogs ?? []).prefix(maxEntries) {
+            let accounts = catalog.accounts.compactMap { $0.account(in: catalog.region) }
+            guard accounts.count == catalog.accounts.count else { continue }
+            store.cache(accounts, owner: catalog.owner, region: catalog.region)
+        }
+
+        // Keep defaults for known editions as explicit choices. Upstream's
+        // Ask in WoW action can then clear an individual edition normally.
+        let editions = Set(InstallableProduct.native
+            .filter { GameCatalog.family(for: $0.productCode) == .worldOfWarcraft }
+            .map { InstallPlatform.macOS.installKey(uid: $0.uid) }).union(["wowf"])
+        let entries = (selections ?? []).prefix(maxEntries)
+        for entry in entries where entry.uid == "*" {
+            guard let account = entry.choice.account(in: entry.region) else { continue }
+            for uid in editions.sorted() {
+                store.select(account, owner: entry.owner, uid: uid, region: entry.region)
+            }
+        }
+        for entry in entries where entry.uid != "*" {
+            guard let account = entry.choice.account(in: entry.region) else { continue }
+            store.select(account, owner: entry.owner, uid: entry.uid, region: entry.region)
+        }
+        store.save(to: defaults)
         return store
     }
 

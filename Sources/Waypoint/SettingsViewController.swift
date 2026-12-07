@@ -123,6 +123,14 @@ private final class GeneralSettings: SettingsPane {
         regionPopup.setAccessibilityLabel("Region")
         section("Region", [regionPopup, note("The Battle.net region games sign in to.")])
 
+        let appearance = NSPopUpButton()
+        appearance.addItems(withTitles: AppAppearance.Mode.allCases.map(\.title))
+        appearance.selectItem(withTitle: AppAppearance.selected.title)
+        appearance.setAccessibilityLabel("Appearance")
+        appearance.target = self
+        appearance.action = #selector(appearanceChanged)
+        section("Appearance", [appearance])
+
         artworkCheckbox.target = self
         artworkCheckbox.action = #selector(artworkChanged)
         section("Artwork", [artworkCheckbox, note("A picture behind each game, and icons for games that aren’t installed. Downloaded from Blizzard’s catalog (about 7 MB); turning this off deletes the downloaded files.")])
@@ -146,6 +154,12 @@ private final class GeneralSettings: SettingsPane {
 
         observeChanges { [weak self] in self?.renderRegion() }
         observeChanges { [weak self] in self?.renderArtwork() }
+    }
+
+    @objc private func appearanceChanged(_ sender: NSPopUpButton) {
+        let modes = AppAppearance.Mode.allCases
+        guard modes.indices.contains(sender.indexOfSelectedItem) else { return }
+        AppAppearance.select(modes[sender.indexOfSelectedItem])
     }
 
     private func renderRegion() {

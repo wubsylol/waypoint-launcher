@@ -22,6 +22,19 @@ final class BackgroundServices: NSObject, UNUserNotificationCenterDelegate {
     @ObservationIgnored private let ledger = UpdateAlertLedger()
     @ObservationIgnored private var pendingAlerts = Set<String>()
 
+    @ObservationIgnored private var libraryOpen = false
+    @ObservationIgnored private var settingsOpen = false
+
+    func setLibraryOpen(_ open: Bool) {
+        libraryOpen = open
+        syncDockPolicy()
+    }
+
+    func setSettingsOpen(_ open: Bool) {
+        settingsOpen = open
+        syncDockPolicy()
+    }
+
     private var notificationsOn: Bool {
         supportsSystemIntegration && UserDefaults.standard.bool(forKey: BackgroundPreferences.notificationsKey)
     }
@@ -151,16 +164,10 @@ final class BackgroundServices: NSObject, UNUserNotificationCenterDelegate {
         if !defaults.bool(forKey: MenuBarItem.defaultsKey), defaults.bool(forKey: BackgroundPreferences.hideDockKey) {
             defaults.set(false, forKey: BackgroundPreferences.hideDockKey)
         }
-        let policy: NSApplication.ActivationPolicy = defaults.bool(forKey: BackgroundPreferences.hideDockKey) ? .accessory : .regular
+        let policy: NSApplication.ActivationPolicy = defaults.bool(forKey: BackgroundPreferences.hideDockKey) && !libraryOpen && !settingsOpen ? .accessory : .regular
         guard NSApp.activationPolicy() != policy else { return }
         NSApp.setActivationPolicy(policy)
-        // Hiding the Dock icon drops the open window behind other apps:
-        // bring Waypoint back, once AppKit has finished the switch.
-        guard let window = NSApp.keyWindow ?? NSApp.windows.first(where: \.isVisible) else { return }
-        DispatchQueue.main.async {
-            NSApp.bringToFront()
-            window.makeKeyAndOrderFront(nil)
-        }
+
     }
 
     private func notify(id: String, build: String, title: String, body: String) {

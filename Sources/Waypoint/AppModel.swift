@@ -167,6 +167,10 @@ final class AppModel {
 
     /// Saved Battle.net accounts, each with its own web session and last
     /// tokens, so switching between them needs no sign-in.
+    func setPortrait(_ id: String?, for owner: String) {
+        accountList.setPortrait(id, for: owner)
+    }
+
     private var accountList = AccountList.load() {
         didSet { accountList.save() }
     }
@@ -189,7 +193,9 @@ final class AppModel {
     }
     @ObservationIgnored private var wowLogCaptures: [String: (pid: pid_t, owner: String, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var wowResultCheck: Task<Void, Never>?
-    private var wowAccountStore = WoWAccountStore.load() {
+    private var wowAccountStore = WoWAccountStore.load(
+        importForkChoices: Bundle.main.bundleIdentifier == "io.wubs.waypoint-review"
+    ) {
         didSet { wowAccountStore.save() }
     }
     private var isFindingWoWAccounts = false

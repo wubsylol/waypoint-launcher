@@ -25,6 +25,7 @@ public struct Account: Codable, Equatable, Sendable, Identifiable {
     public var battleTag: String?
     public var email: String?
     public var session: WebSessionID
+    public var portraitID: String?
     public var tint: AccountTint
 
     public init(id: String, battleTag: String? = nil, email: String? = nil, session: WebSessionID, tint: AccountTint = .blue) {
@@ -37,7 +38,7 @@ public struct Account: Codable, Equatable, Sendable, Identifiable {
 
     /// The BattleTag once Blizzard's account page has told us; until then
     /// the email, or the bare account id.
-    public var displayName: String { battleTag ?? email ?? "Account \(id)" }
+    public var displayName: String { battleTag.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? "Account \(id)" }
 }
 
 /// The saved accounts and the one games launch with.
@@ -82,6 +83,11 @@ public struct AccountList: Codable, Equatable, Sendable {
         let used = Set(accounts.map(\.tint))
         return AccountTint.allCases.first { !used.contains($0) }
             ?? AccountTint.allCases[accounts.count % AccountTint.allCases.count]
+    }
+
+    public mutating func setPortrait(_ portraitID: String?, for id: String) {
+        guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        accounts[index].portraitID = portraitID
     }
 
     /// Fills in what Blizzard's account page says about a saved account.

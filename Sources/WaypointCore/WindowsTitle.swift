@@ -33,7 +33,7 @@ public enum WindowsTitle: String, CaseIterable, Sendable {
     public var backend: Backend { self == .heroes ? .dxmt : .d3dMetal }
     /// What the library says after the name: "Windows", or "Windows · Preview"
     /// until gameplay checks have passed.
-    public var platformLabel: String { isQualified ? "Windows" : "Windows · Preview" }
+    public var platformLabel: String { "Windows" }
     /// How it runs, for a tooltip: the backend is detail, not part of the name.
     public var backendDescription: String {
         backend == .dxmt ? "Runs with Wine and DXMT." : "Runs with Wine and D3DMetal."

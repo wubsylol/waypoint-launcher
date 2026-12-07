@@ -329,7 +329,7 @@ step "Testing"
 xcrun swift test
 
 step "Building Waypoint $version"
-APP_PATH="$app" VERSION="$version" SIGN_IDENTITY="$identity" SPARKLE_FEED="$feed_url" CHANNEL="$channel" \
+BUNDLE_ID=dev.waypoint.launcher APP_PATH="$app" VERSION="$version" SIGN_IDENTITY="$identity" SPARKLE_FEED="$feed_url" CHANNEL="$channel" \
     BUILD_NUMBER="${build_number:-$(git rev-list --count HEAD)}" scripts/bundle.sh
 codesign --verify --deep --strict "$app"
 [[ -n "$reuse_windows_from" ]] || python3 scripts/validate-windows-publication.py "$component" --app "$app"

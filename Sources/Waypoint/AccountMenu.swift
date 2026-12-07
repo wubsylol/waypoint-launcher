@@ -21,6 +21,9 @@ enum AccountMenu {
             Task { await model.addAccount() }
         })
         if let active = model.activeAccount {
+            items.append(ActionItem("Choose Portrait…", enabled: enabled) {
+                PortraitPicker.show(model: model, account: active)
+            })
             items.append(ActionItem("Sign In to \(active.displayName) Again…", enabled: enabled) {
                 Task { await model.signInAgain() }
             })
@@ -70,11 +73,9 @@ extension AccountTint {
 }
 
 extension NSImage {
-    /// The account's avatar: a person on a circle in its tint, so accounts
-    /// tell apart at a glance. Signed out, the plain outline.
-    static func account(_ account: Account?) -> NSImage? {
-        guard let account else { return .symbol("person.crop.circle") }
-        let colors = NSImage.SymbolConfiguration(paletteColors: [.white, account.tint.color])
-        return .symbol("person.crop.circle.fill")?.withSymbolConfiguration(colors)
+    /// The chosen portrait, or the circular Waypoint icon.
+    @MainActor static func account(_ account: Account?) -> NSImage? {
+        if let id = account?.portraitID, let portrait = PortraitImages.shared.image(id: id) { return portrait }
+        return .waypointPortrait
     }
 }

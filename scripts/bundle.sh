@@ -10,7 +10,7 @@
 #   SPARKLE_FEED   appcast URL for self-updates. Defaults to the release feed
 #                  on S3 for signed builds (see release.sh); ad-hoc builds get
 #                  none, so development copies never replace themselves.
-#   BUNDLE_ID      bundle identifier (default: dev.waypoint.launcher)
+#   BUNDLE_ID      bundle identifier (default: io.wubs.waypoint-review)
 #   CHANNEL        "tip" marks a tip build (WaypointChannel in Info.plist); it
 #                  must not use the release feed. Default: stable.
 #   WINDOWS_RUNTIME signed download descriptor directory (default:
@@ -32,9 +32,9 @@ identity="${SIGN_IDENTITY:--}"
 if [[ "${WINDOWS_EXPERIMENTAL:-0}" == "1" ]]; then
     bundle_id="${BUNDLE_ID:-dev.waypoint.windows-preview}"
 else
-    bundle_id="${BUNDLE_ID:-dev.waypoint.launcher}"
+    bundle_id="${BUNDLE_ID:-io.wubs.waypoint-review}"
 fi
-if [[ -z "${SPARKLE_FEED+set}" && "$identity" != "-" && "${WINDOWS_EXPERIMENTAL:-0}" != "1" ]]; then
+if [[ -z "${SPARKLE_FEED+set}" && "$identity" != "-" && "$bundle_id" == "dev.waypoint.launcher" && "${WINDOWS_EXPERIMENTAL:-0}" != "1" ]]; then
     feed="https://storage.yandexcloud.net/macos-releases/waypoint/appcast.xml"
 else
     feed="${SPARKLE_FEED:-}"
@@ -128,6 +128,9 @@ sign "$sparkle/Versions/B/Autoupdate"
 sign "$sparkle/Versions/B/Updater.app"
 sign "$sparkle"
 windows_runtime="${WINDOWS_RUNTIME:-build/windows-runtime-release/distribution}"
+if [[ -z "${WINDOWS_RUNTIME+set}" && "$bundle_id" == "io.wubs.waypoint-review" && ! -d "$windows_runtime" ]]; then
+    windows_runtime="Resources/WindowsRuntime"
+fi
 if [[ "$windows_runtime" != "none" && -f "$windows_runtime/distribution.json" ]]; then
     mkdir -p "$app/Contents/Resources/WindowsRuntime"
     cp "$windows_runtime/distribution.json" "$app/Contents/Resources/WindowsRuntime/distribution.json"
