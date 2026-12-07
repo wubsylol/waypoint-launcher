@@ -9,15 +9,13 @@ final class MenuBarItem: NSObject, NSMenuDelegate {
     static let defaultsKey = "showsMenuBarItem"
 
     private let model: AppModel
-    private let appUpdater: AppUpdater
     private var statusItem: NSStatusItem?
     private var quickActions: NSMenu?
     private var visibility: NSKeyValueObservation?
     private var observer: NSObjectProtocol?
 
-    init(model: AppModel, appUpdater: AppUpdater) {
+    init(model: AppModel) {
         self.model = model
-        self.appUpdater = appUpdater
         super.init()
         observer = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -80,15 +78,7 @@ final class MenuBarItem: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(AccountMenu.submenuItem(model: model))
         menu.addItem(.separator())
-        if let version = appUpdater.readyVersion {
-            menu.addItem(ActionItem("Restart to Update Waypoint \(version)") { [appUpdater] in
-                appUpdater.restartToUpdate()
-            })
-        } else if appUpdater.isDownloading {
-            menu.addItem(ActionItem("Downloading Update…", enabled: false) {})
-        }
-        menu.addItem(ActionItem("Check for Updates") { [model, appUpdater] in
-            appUpdater.checkNow()
+        menu.addItem(ActionItem("Check for Game Updates") { [model] in
             Task { await model.checkForUpdates(force: true) }
         })
         menu.addItem(ActionItem("Rescan Games") { [model] in model.reload() })

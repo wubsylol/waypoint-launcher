@@ -14,8 +14,8 @@ and no notifications.
   `keyAELaunchedAsLogInItem`, best effort: if macOS doesn't mark it, the window
   opens). Opening Waypoint by hand always shows the window. When macOS wants
   approval, Settings says so and offers Login Items Settings….
-- **Notifications.** "Notify me about updates" asks macOS for permission.
-  Each new build of a game, and a downloaded Waypoint update, is announced
+- **Notifications.** "Notify me about game updates" asks macOS for permission.
+  Each new build of a game is announced
   once (`UpdateAlertLedger`), silently; while Waypoint is in front it goes
   straight to Notification Center without a banner. Clicking one opens the
   library. Only people who turn this on connect to Notification Center.

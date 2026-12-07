@@ -14,7 +14,6 @@ final class BackgroundServices: NSObject, UNUserNotificationCenterDelegate {
     private(set) var loginError: String?
     private(set) var notificationsError: String?
     @ObservationIgnored var openLibrary: (() -> Void)?
-    @ObservationIgnored private var announceAppUpdate: (() -> Void)?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var defaultsObserver: NSObjectProtocol?
@@ -46,7 +45,7 @@ final class BackgroundServices: NSObject, UNUserNotificationCenterDelegate {
         if notificationsOn { UNUserNotificationCenter.current().delegate = self }
     }
 
-    func start(model: AppModel, updater: AppUpdater) {
+    func start(model: AppModel) {
         self.model = model
         model.updateChecked = { [weak self] game, check in
             guard let self, self.notificationsOn else { return }
@@ -61,20 +60,10 @@ final class BackgroundServices: NSObject, UNUserNotificationCenterDelegate {
             self.notify(id: "game:" + game.id, build: check.latest.buildConfig,
                         title: "\(game.displayName) Update Available", body: body)
         }
-        updater.updateAvailable = { [weak self] version, build in
-            self?.notify(id: "waypoint", build: build, title: "Waypoint \(version) Is Ready",
-                         body: "It installs when you quit Waypoint.")
-        }
-        updater.noUpdateAvailable = { [weak self] in
-            guard self?.notificationsOn == true else { return }
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["waypoint"])
-        }
-        announceAppUpdate = { [weak updater] in updater?.announceAvailableUpdate() }
         // Launch has its own check (AppModel); these keep a long-running
         // Waypoint current.
-        model.gameplayChanged = { [weak self, weak updater] playing in
+        model.gameplayChanged = { [weak self] playing in
             self?.scheduleChecks(playing: playing)
-            updater?.gameplayChanged(playing)
         }
         scheduleChecks(playing: model.backgroundWorkSuspended)
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -132,7 +121,6 @@ final class BackgroundServices: NSObject, UNUserNotificationCenterDelegate {
                 let granted = try await center.requestAuthorization(options: [.alert])
                 UserDefaults.standard.set(granted, forKey: BackgroundPreferences.notificationsKey)
                 if granted {
-                    announceAppUpdate?()
                     // Updates already found are announced now, not in 30
                     // minutes. Not awaited: Settings stays usable meanwhile.
                     Task { [model] in await model?.checkForUpdates(force: true) }

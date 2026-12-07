@@ -81,7 +81,6 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     private let model: AppModel
-    private let appUpdater: AppUpdater
     private var rows: [Row] = []
     /// A game dropped in the list, until its drag ends: its uid, and that
     /// of the game it goes before (nil: last).
@@ -91,10 +90,7 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
     private let scrollView = NSScrollView()
     private let updateBanner = NSView()
     private let updateIcon = NSImageView()
-    private let updateSpinner = NSProgressIndicator.spinner()
     private let updateText = NSTextField.label(.callout, color: .secondaryLabelColor)
-    private let restartButton = NSButton(title: "Restart to Update", target: nil,
-                                         action: #selector(AppDelegate.restartToUpdate(_:)))
     private let accountMenu = NSMenu()
     private var accountItem: NSMenuToolbarItem?
     private var subtitle = ""
@@ -113,9 +109,8 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
         return toolbar
     }()
 
-    init(model: AppModel, appUpdater: AppUpdater) {
+    init(model: AppModel) {
         self.model = model
-        self.appUpdater = appUpdater
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -160,12 +155,9 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
         content.setContentHuggingPriority(.init(1), for: .vertical)
         content.setContentCompressionResistancePriority(.init(1), for: .vertical)
 
-        // Waypoint's own updates, inline instead of Sparkle's windows.
-        if #available(macOS 26.0, *) { restartButton.borderShape = .capsule }
-        restartButton.bezelColor = .controlAccentColor
-        let updateBar = NSStackView()
-        updateBar.setViews([updateSpinner, updateIcon, updateText], in: .leading)
-        updateBar.setViews([restartButton], in: .trailing)
+        let updateBar = NSStackView(views: [updateIcon, updateText])
+        updateIcon.image = .symbol("info.circle")
+        updateIcon.contentTintColor = .secondaryLabelColor
         updateBar.spacing = 8
         updateBar.detachesHiddenViews = true
         updateBar.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 8)
@@ -241,18 +233,10 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
         if accountItem?.toolTip != accountTooltip { accountItem?.toolTip = accountTooltip }
         accountItem?.image = .account(model.activeAccount)
 
-        let ready = appUpdater.readyVersion != nil
         let recoveryError = model.downloadRecoveryError
-        updateBanner.isHidden = appUpdater.status == nil && !ready && recoveryError == nil
-        updateText.stringValue = appUpdater.status ?? recoveryError ?? ""
-        let updateTooltip = appUpdater.status ?? recoveryError
-        if updateText.toolTip != updateTooltip { updateText.toolTip = updateTooltip }
-        updateSpinner.isHidden = !appUpdater.isBusy
-        if appUpdater.isBusy { updateSpinner.startAnimation(nil) } else { updateSpinner.stopAnimation(nil) }
-        updateIcon.isHidden = appUpdater.isBusy
-        updateIcon.image = .symbol(ready ? "arrow.down.circle.fill" : "info.circle")
-        updateIcon.contentTintColor = ready ? .controlAccentColor : .secondaryLabelColor
-        restartButton.isHidden = !ready
+        updateBanner.isHidden = recoveryError == nil
+        updateText.stringValue = recoveryError ?? ""
+        updateText.toolTip = recoveryError
     }
 
     private func show(_ newRows: [Row]) {

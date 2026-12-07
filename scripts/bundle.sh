@@ -3,22 +3,17 @@
 #
 #   APP_PATH       where to put the app (default: build/Waypoint.app)
 #   VERSION        marketing version (default: latest v* tag, else 0.1.0)
-#   BUILD_NUMBER   CFBundleVersion, what Sparkle compares (default: commit count)
+#   BUILD_NUMBER   CFBundleVersion (default: commit count)
 #   SIGN_IDENTITY  codesign identity (default: ad-hoc "-"). A real identity
 #                  also enables the hardened runtime and a secure timestamp,
 #                  which notarization requires.
-#   SPARKLE_FEED   appcast URL for self-updates. Defaults to the release feed
-#                  on S3 for signed builds (see release.sh); ad-hoc builds get
-#                  none, so development copies never replace themselves.
 #   BUNDLE_ID      bundle identifier (default: io.wubs.waypoint-review)
-#   CHANNEL        "tip" marks a tip build (WaypointChannel in Info.plist); it
-#                  must not use the release feed. Default: stable.
 #   WINDOWS_RUNTIME signed download descriptor directory (default:
 #                  build/windows-runtime-release/distribution if present).
 #                  A staged full runtime remains supported for local builds.
 #                  Set to "none" to omit Windows HotS support.
 #   WINDOWS_EXPERIMENTAL=1 isolates a development build with a separate
-#                  bundle identifier and no public update feed. Public Windows
+#                  bundle identifier. Public Windows
 #                  Overwatch and Diablo profiles retain Preview labels.
 #
 # Uses Xcode's toolchain: open-source toolchains may not match the installed SDK.
@@ -34,25 +29,6 @@ if [[ "${WINDOWS_EXPERIMENTAL:-0}" == "1" ]]; then
 else
     bundle_id="${BUNDLE_ID:-io.wubs.waypoint-review}"
 fi
-if [[ -z "${SPARKLE_FEED+set}" && "$identity" != "-" && "$bundle_id" == "dev.waypoint.launcher" && "${WINDOWS_EXPERIMENTAL:-0}" != "1" ]]; then
-    feed="https://storage.yandexcloud.net/macos-releases/waypoint/appcast.xml"
-else
-    feed="${SPARKLE_FEED:-}"
-fi
-if [[ "${WINDOWS_EXPERIMENTAL:-0}" == "1" && "$feed" == "https://storage.yandexcloud.net/macos-releases/waypoint/appcast.xml" ]]; then
-    print -u2 "Experimental builds cannot use the production Sparkle feed"
-    exit 1
-fi
-channel="${CHANNEL:-stable}"
-[[ "$channel" == "stable" || "$channel" == "tip" ]] || { print -u2 "CHANNEL must be stable or tip"; exit 1 }
-if [[ "$channel" == "tip" && "$feed" == "https://storage.yandexcloud.net/macos-releases/waypoint/appcast.xml" ]]; then
-    print -u2 "Tip builds cannot use the release feed"
-    exit 1
-fi
-# Public half of the EdDSA key that signs updates; the private half lives in
-# the release machine's keychain (generate_keys --account waypoint).
-sparkle_public_key="mfL3STHC28BUAVXlUOjMVv0pZ8noAtFWM115ekfpbsg="
-
 swift_flags=()
 [[ "${WINDOWS_EXPERIMENTAL:-0}" != "1" ]] || swift_flags=(-Xswiftc -DWAYPOINT_WINDOWS_EXPERIMENTAL)
 nice -n 19 xcrun swift build -c release --arch arm64 --product Waypoint "${swift_flags[@]}"
@@ -60,33 +36,13 @@ bin_dir="$(xcrun swift build -c release --arch arm64 --show-bin-path)"
 
 app="${APP_PATH:-build/Waypoint.app}"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin_dir/Waypoint" "$app/Contents/MacOS/Waypoint"
 cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-install_name_tool -add_rpath @executable_path/../Frameworks "$app/Contents/MacOS/Waypoint"
-
-# Sparkle. Its XPC services exist for sandboxed apps; Waypoint isn't one.
-sparkle="$app/Contents/Frameworks/Sparkle.framework"
-ditto "$bin_dir/Sparkle.framework" "$sparkle"
-rm -rf "$sparkle/Versions/B/XPCServices" "$sparkle/XPCServices"
-
-sparkle_keys="    <key>SUPublicEDKey</key><string>${sparkle_public_key}</string>"
 windows_experimental=""
 if [[ "${WINDOWS_EXPERIMENTAL:-0}" == "1" ]]; then
     windows_experimental="    <key>WaypointWindowsExperimental</key><true/>"
 fi
-channel_keys=""
-[[ "$channel" == "stable" ]] || channel_keys="    <key>WaypointChannel</key><string>${channel}</string>"
-if [[ -n "$feed" ]]; then
-    # Check, download and install without asking; Waypoint shows progress
-    # inline and installs on quit (see AppUpdater.swift).
-    sparkle_keys+="
-    <key>SUFeedURL</key><string>${feed}</string>
-    <key>SUEnableAutomaticChecks</key><true/>
-    <key>SUAutomaticallyUpdate</key><true/>
-    <key>SUScheduledCheckInterval</key><integer>14400</integer>"
-fi
-
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -109,14 +65,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
          keep them dirty after they're freed (80 MB vs 6 MB idle afterwards). -->
     <key>LSEnvironment</key><dict><key>MallocLargeCache</key><string>0</string></dict>
 ${windows_experimental}
-${channel_keys}
-${sparkle_keys}
 </dict>
 </plist>
 PLIST
 plutil -lint -s "$app/Contents/Info.plist"
 
-# Sign inside out: Sparkle's helpers, the framework, then the app.
+# Sign the app after adding any runtime resources.
 sign() {
     if [[ "$identity" == "-" ]]; then
         codesign --force --sign - "$@"
@@ -124,9 +78,6 @@ sign() {
         codesign --force --sign "$identity" --options runtime --timestamp "$@"
     fi
 }
-sign "$sparkle/Versions/B/Autoupdate"
-sign "$sparkle/Versions/B/Updater.app"
-sign "$sparkle"
 windows_runtime="${WINDOWS_RUNTIME:-build/windows-runtime-release/distribution}"
 if [[ -z "${WINDOWS_RUNTIME+set}" && "$bundle_id" == "io.wubs.waypoint-review" && ! -d "$windows_runtime" ]]; then
     windows_runtime="Resources/WindowsRuntime"
@@ -167,4 +118,4 @@ else
     sign "$app"
 fi
 codesign --verify --deep --strict "$app"
-echo "Built $app $version ($build_number, $(lipo -archs "$app/Contents/MacOS/Waypoint"), signed: $identity, feed: ${feed:-none})"
+echo "Built $app $version ($build_number, $(lipo -archs "$app/Contents/MacOS/Waypoint"), signed: $identity)"

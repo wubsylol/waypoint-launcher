@@ -8,8 +8,7 @@ enum MainMenu {
         let app = NSMenu(title: "Waypoint")
         app.delegate = delegate
         app.addItem(withTitle: "About Waypoint", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        app.addItem(withTitle: "Check for Updates…", action: #selector(AppDelegate.checkForUpdates(_:)), keyEquivalent: "")
-        app.addItem(withTitle: "Restart to Update Waypoint", action: #selector(AppDelegate.restartToUpdate(_:)), keyEquivalent: "")
+        app.addItem(withTitle: "Check for Game Updates…", action: #selector(AppDelegate.checkForUpdates(_:)), keyEquivalent: "")
         app.addItem(.separator())
         app.addItem(withTitle: "Settings…", action: #selector(AppDelegate.showSettings(_:)), keyEquivalent: ",")
         app.addItem(.separator())

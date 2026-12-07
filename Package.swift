@@ -8,15 +8,9 @@ let package = Package(
         .executable(name: "Waypoint", targets: ["Waypoint"]),
         .executable(name: "waypoint-cli", targets: ["waypoint-cli"]),
     ],
-    dependencies: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.9.5"),
-    ],
     targets: [
         .target(name: "WaypointCore"),
-        .executableTarget(name: "Waypoint", dependencies: [
-            "WaypointCore",
-            .product(name: "Sparkle", package: "Sparkle"),
-        ], linkerSettings: [
+        .executableTarget(name: "Waypoint", dependencies: ["WaypointCore"], linkerSettings: [
             // SwiftPM (and Xcode building this package) links without telling
             // the linker which SDK it used, so the binary would claim the
             // deployment target's, 14.0, and macOS 26 and later draw such an

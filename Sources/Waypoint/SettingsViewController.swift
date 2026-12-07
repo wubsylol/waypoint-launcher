@@ -5,10 +5,10 @@ import WaypointCore
 /// Settings (⌘,): a toolbar of panes, each a short column of titled sections.
 @MainActor
 final class SettingsViewController: NSTabViewController {
-    init(model: AppModel, appUpdater: AppUpdater, backgroundServices: BackgroundServices) {
+    init(model: AppModel, backgroundServices: BackgroundServices) {
         super.init(nibName: nil, bundle: nil)
         tabStyle = .toolbar
-        add(GeneralSettings(model: model, updater: appUpdater), "General", symbol: "gearshape")
+        add(GeneralSettings(model: model), "General", symbol: "gearshape")
         add(DownloadSettings(model: model), "Downloads", symbol: "arrow.down.circle")
         add(AccountSettings(model: model), "Account", symbol: "person.crop.circle")
         add(BackgroundSettings(services: backgroundServices), "Background", symbol: "menubar.rectangle")
@@ -102,14 +102,8 @@ private final class GeneralSettings: SettingsPane {
     private let model: AppModel
     private let regionPopup = NSPopUpButton()
     private let artworkCheckbox = NSButton(checkboxWithTitle: "Show game artwork", target: nil, action: nil)
-    private let updater: AppUpdater
-    private let tipsCheckbox = NSButton(checkboxWithTitle: "Get tip builds", target: nil, action: nil)
-    private let tipsStatus = NSTextField(wrappingLabelWithString: "")
-    private let restartButton = NSButton(title: "Restart to Update", target: nil, action: nil)
-
-    init(model: AppModel, updater: AppUpdater) {
+    init(model: AppModel) {
         self.model = model
-        self.updater = updater
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -135,23 +129,6 @@ private final class GeneralSettings: SettingsPane {
         artworkCheckbox.action = #selector(artworkChanged)
         section("Artwork", [artworkCheckbox, note("A picture behind each game, and icons for games that aren’t installed. Downloaded from Blizzard’s catalog (about 7 MB); turning this off deletes the downloaded files.")])
 
-        // Development builds don't update themselves: no choice to offer.
-        if updater.canUpdate {
-            tipsCheckbox.target = self
-            tipsCheckbox.action = #selector(tipsChanged)
-            tipsStatus.font = .preferredFont(forTextStyle: .subheadline)
-            tipsStatus.preferredMaxLayoutWidth = Self.width - 48
-            restartButton.target = self
-            restartButton.action = #selector(restart)
-            let running = updater.running == .tip
-                ? " This copy is tip build \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")."
-                : ""
-            section("Updates", [tipsCheckbox,
-                                note("Try what’s next before it’s released: new features, which may be unfinished. Turning this off goes back to the latest release.\(running)"),
-                                tipsStatus, restartButton])
-            observeChanges { [weak self] in self?.renderUpdates() }
-        }
-
         observeChanges { [weak self] in self?.renderRegion() }
         observeChanges { [weak self] in self?.renderArtwork() }
     }
@@ -173,18 +150,6 @@ private final class GeneralSettings: SettingsPane {
     }
 
     private func renderArtwork() { artworkCheckbox.state = model.showsArtwork ? .on : .off }
-
-    private func renderUpdates() {
-        tipsCheckbox.state = updater.receivesTips ? .on : .off
-        tipsStatus.stringValue = updater.status ?? ""
-        tipsStatus.isHidden = updater.status == nil
-        restartButton.isHidden = updater.readyVersion == nil
-        // Only while General shows: another pane must keep its own height.
-        if view.window != nil { fit() }
-    }
-
-    @objc private func tipsChanged() { updater.setReceivesTips(tipsCheckbox.state == .on) }
-    @objc private func restart() { updater.restartToUpdate() }
     @objc private func artworkChanged() { model.showsArtwork = artworkCheckbox.state == .on }
 }
 
@@ -242,7 +207,7 @@ private final class BackgroundSettings: SettingsPane {
     private let loginCheckbox = NSButton(checkboxWithTitle: "Open Waypoint at login", target: nil, action: nil)
     private lazy var loginNote = note()
     private let loginItemsButton = NSButton(title: "Login Items Settings…", target: nil, action: nil)
-    private let notificationsCheckbox = NSButton(checkboxWithTitle: "Notify me about updates", target: nil, action: nil)
+    private let notificationsCheckbox = NSButton(checkboxWithTitle: "Notify me about game updates", target: nil, action: nil)
     private lazy var notificationsNote = note()
     /// While macOS applies a click, its checkbox keeps showing what was
     /// clicked: redrawing from the old status would flip it back and forth.

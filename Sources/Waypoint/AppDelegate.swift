@@ -5,7 +5,6 @@ import WaypointCore
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
     let model = AppModel()
-    lazy var appUpdater = AppUpdater(playing: model.backgroundWorkSuspended)
     let backgroundServices = BackgroundServices()
     private var libraryWindow: NSWindow?
     private var settingsWindow: NSWindow?
@@ -13,9 +12,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var isTerminating = false
 
     static func main() {
-        // Started by a tip build going back to the release: swap and exit,
-        // before anything else (no model, no Sparkle, no window).
-        if ReleaseReturn.isSwapRequest() { ReleaseReturn.performSwap() }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -32,11 +28,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppAppearance.apply()
-        appUpdater.prepareForRestart = { [weak model] in await model?.prepareToQuit() ?? true }
         NSApp.mainMenu = MainMenu.make(for: self)
-        menuBarItem = MenuBarItem(model: model, appUpdater: appUpdater)
+        menuBarItem = MenuBarItem(model: model)
         backgroundServices.openLibrary = { [weak self] in self?.showLibrary(nil) }
-        backgroundServices.start(model: model, updater: appUpdater)
+        backgroundServices.start(model: model)
         // Opened by hand, Waypoint shows its window even with the Dock icon
         // hidden; started at login, it waits in the background.
         if !Self.launchedAtLogin { showLibrary(nil) }
@@ -49,10 +44,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private static var launchedAtLogin: Bool {
         let event = NSAppleEventManager.shared().currentAppleEvent
         return event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        appUpdater.willTerminate()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -68,8 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return .terminateLater
     }
 
-    /// Closing the window doesn't quit (AppKit's default): game downloads and
-    /// Sparkle's install-on-quit keep going. Reopening Waypoint (Dock click,
+    /// Closing the window doesn't quit, so game downloads keep going.
+    /// Reopening Waypoint (Dock click,
     /// Spotlight, Raycast, `open`) brings the library back.
     /// Goes by the library, not by any window: with only Settings open,
     /// reopening still brings the games back.
@@ -89,20 +80,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.autoenablesItems = false
         GameMenuItems.add(to: menu, model: model)
         if !menu.items.isEmpty { menu.addItem(.separator()) }
-        // One update line, for where Waypoint's update stands. No version: the
-        // Dock menu names commands, not builds. While downloading, a dimmed
-        // line, since the Dock has no status line to show progress in.
-        let update: NSMenuItem
-        if appUpdater.readyVersion != nil {
-            update = NSMenuItem(title: "Restart to Update Waypoint", action: #selector(restartToUpdate(_:)), keyEquivalent: "")
-        } else if appUpdater.isDownloading {
-            update = NSMenuItem(title: "Downloading Update…", action: nil, keyEquivalent: "")
-            update.isEnabled = false
-        } else {
-            update = NSMenuItem(title: "Check for Updates", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
-        }
-        update.target = self
-        menu.addItem(update)
+        let check = NSMenuItem(title: "Check for Game Updates", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+        check.target = self
+        menu.addItem(check)
         return menu
     }
 
@@ -126,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func makeLibraryWindow() -> NSWindow {
-        let library = LibraryViewController(model: model, appUpdater: appUpdater)
+        let library = LibraryViewController(model: model)
         // The toolbar and the frame come first and the content last. Each of
         // them lays the window out; with the content already in, that was
         // three passes over the list, building its rows, instead of one.
@@ -155,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc func showSettings(_ sender: Any?) {
-        let window = settingsWindow ?? NSWindow(contentViewController: SettingsViewController(model: model, appUpdater: appUpdater, backgroundServices: backgroundServices))
+        let window = settingsWindow ?? NSWindow(contentViewController: SettingsViewController(model: model, backgroundServices: backgroundServices))
         window.styleMask = [.titled, .closable]
         window.toolbarStyle = .preference
         window.isReleasedWhenClosed = false
@@ -179,15 +159,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: Commands
 
-    /// One command for everything: games (Blizzard's version service) and
-    /// Waypoint itself (Sparkle, in the background).
+    /// Check installed games through Blizzard’s version service.
     @objc func checkForUpdates(_ sender: Any?) {
-        appUpdater.checkNow()
         Task { await model.checkForUpdates(force: true) }
-    }
-
-    @objc func restartToUpdate(_ sender: Any?) {
-        appUpdater.restartToUpdate()
     }
 
     @objc func updateAllGames(_ sender: Any?) {
@@ -238,17 +212,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSWorkspace.shared.activateFileViewerSelecting([Diagnostics.shared.directory])
     }
 
-    /// The app menu: shows whichever update command applies as it opens,
-    /// and names the account Sign In Again and Sign Out apply to.
+    /// Names the account that Sign In Again and Sign Out apply to.
     func menuNeedsUpdate(_ menu: NSMenu) {
-        let ready = appUpdater.readyVersion
         for item in menu.items {
             switch item.action {
-            case #selector(checkForUpdates(_:)):
-                item.isHidden = ready != nil
-            case #selector(restartToUpdate(_:)):
-                item.isHidden = ready == nil
-                item.title = "Restart to Update Waypoint \(ready ?? "")"
             case #selector(addAccount(_:)):
                 item.title = model.accounts.isEmpty ? "Sign In to Battle.net…" : "Add Battle.net Account…"
             case #selector(signInAgain(_:)):
