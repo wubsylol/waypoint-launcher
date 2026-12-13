@@ -507,6 +507,12 @@ final class GameCell: NSView {
             if let addOns = game.addOnsFolder {
                 menu.addItem(ActionItem("Open AddOns Folder") { NSWorkspace.shared.open(addOns) })
             }
+            // Off the golden path, and reads nothing from the disk here.
+            if game.supportsAddOns {
+                menu.addItem(ActionItem("Add-Ons…", enabled: model.canManageAddOns(game)) { [weak self] in
+                    self?.window?.contentViewController?.presentAsSheet(AddOnsSheet(game: game, model: model))
+                })
+            }
         }
         // Unsupported games too: removing one is the one thing left to do with it.
         if game.isInstalled, !state.isRunning {

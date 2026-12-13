@@ -132,6 +132,8 @@ final class AppModel {
     @ObservationIgnored private var recentlyPlayed: [String] =
         UserDefaults.standard.stringArray(forKey: AppModel.recentlyPlayedKey)
         ?? UserDefaults.standard.string(forKey: AppModel.lastPlayedKey).map { [String($0.prefix { $0 != "@" })] } ?? []
+    /// Each WoW version's add-ons, kept current automatically.
+    @ObservationIgnored let addOns = AddOnsModel()
     /// Game uid -> result of the last update check.
     private(set) var updates: [String: UpdateCheck] = [:]
     @ObservationIgnored private var updateCheckSchedule = UpdateCheckSchedule()
@@ -1119,6 +1121,11 @@ final class AppModel {
             guard updateCheckSchedule.complete(), !isPreparingToQuit else { break }
             announces = announces || updateCheckSchedule.followUpAnnounces
         } while true
+        // The add-ons too, at launch and with every background check; at
+        // most hourly, since nothing tells Waypoint an add-on has a release.
+        for game in discoveredGames where canManageAddOns(game) {
+            addOns.updateAutomatically(game, minimumInterval: 3600)
+        }
         return true
     }
 
@@ -1443,6 +1450,9 @@ final class AppModel {
     private func runDownload(uid: String) async {
         defer { scheduleAutomaticUpdates() }
         let request = downloads[uid]?.request
+        if request?.kind == .update, let game = discoveredGames.first(where: { $0.id == uid }), canManageAddOns(game) {
+            addOns.updateAutomatically(game)
+        }
         let wasAutomatic = downloads[uid]?.isAutomaticUpdate == true
         let result = await downloadQueue.run(key: uid)
         if wasAutomatic, case .failed = result, let build = request?.target?.buildConfig {
@@ -1457,6 +1467,9 @@ final class AppModel {
             }
             reload()
             requestBackgroundCheck(force: true)
+            if request?.kind == .update, let game = discoveredGames.first(where: { $0.id == uid }), canManageAddOns(game) {
+                addOns.updateAutomatically(game)
+            }
         }
     }
 
@@ -1630,7 +1643,8 @@ final class AppModel {
         }
     }
 
-    var hasActiveDownloads: Bool { downloadQueue.hasActiveJobs }
+    /// Downloads, or add-on work that mustn't stop halfway: quitting waits.
+    var hasActiveDownloads: Bool { downloadQueue.hasActiveJobs || addOns.isBusy }
     var downloadRecoveryError: String? {
         downloadQueue.restoreErrors.first.map { "Some unfinished downloads could not be restored. \($0)" }
     }
@@ -1639,11 +1653,14 @@ final class AppModel {
         isPreparingToQuit = true
         automaticUpdateTimer?.invalidate()
         automaticUpdateTimer = nil
+        // An add-on swap in progress finishes; downloads stop.
+        await addOns.prepareToQuit()
         do {
             try await downloadQueue.pauseAll()
             return true
         } catch {
             isPreparingToQuit = false
+            addOns.quitCancelled()
             scheduleAutomaticUpdates()
             NSAlert(error: error).runModalInFront()
             return false
@@ -1652,6 +1669,16 @@ final class AppModel {
 
     // MARK: Uninstalling
 
+    /// Whether the add-ons sheet and automatic updates apply: an installed
+    /// Mac WoW version whose drive is there and that nothing else is
+    /// removing.
+    func canManageAddOns(_ game: Game) -> Bool {
+        game.supportsAddOns && game.isInstalled && !game.isOffline &&
+            !isPreparingToQuit && !isUninstalling(uid: game.id) &&
+            !uninstallingFolders.contains(Self.folderKey(game.install.installPath)) &&
+            !cleaningFolders.contains(Self.folderKey(game.install.installPath))
+    }
+
     /// Whether `game` can be uninstalled now: it's on disk, and nothing in
     /// its folder is running, busy or has a download to resume (a paused
     /// WoW install keeps its data in the shared storage).
@@ -1659,7 +1686,7 @@ final class AppModel {
         let folder = Self.folderKey(game.install.installPath)
         let neighbours = discoveredGames.filter { Self.folderKey($0.install.installPath) == folder }
         return game.isInstalled && !isBusy(game) && !isRunning(game) && !cleaningFolders.contains(folder) &&
-            !neighbours.contains { isRunning($0) || isBusy(uid: $0.id) } &&
+            !neighbours.contains { isRunning($0) || isBusy(uid: $0.id) || addOns.isWorking($0) } &&
             !downloads.keys.contains { $0 != game.id && jobFolders[$0] == folder }
     }
 
@@ -1822,6 +1849,10 @@ final class AppModel {
     /// active one stays active.
     func play(_ game: Game, forceSignIn: Bool = false, as accountID: String? = nil) async {
         guard canPlay(game) else { return }
+        // Automatic add-on updates hold off from here until the game runs
+        // (then the process list holds them).
+        addOns.launching.insert(game.id)
+        defer { addOns.launching.remove(game.id) }
         guard acceptGraphicsLicense(for: WindowsTitle.forInstall(game.install)) else { return }
         let account: Account?
         if let accountID {
@@ -2651,7 +2682,11 @@ final class AppModel {
         observeNativeExits(nativePIDs)
         let started = nowRunning.subtracting(running)
         notePlayed(Set(discoveredGames.filter { started.contains($0.id) }.map(\.install.uid)))
+        let stopped = running.subtracting(nowRunning)
         running = nowRunning
+        for game in discoveredGames where stopped.contains(game.id) && canManageAddOns(game) {
+            addOns.gameQuit(game)
+        }
         for game in windowsGames {
             for pid in windowsProcesses[game.id] ?? [] { observeWindowsExit(pid: pid, game: game) }
         }
