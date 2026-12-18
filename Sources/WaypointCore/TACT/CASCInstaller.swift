@@ -108,7 +108,7 @@ public struct CASCInstaller: Sendable {
     /// Biggest single range request when merging neighbouring blobs.
     public var maxBatchBytes: UInt64 = 64 << 20
     /// Merge blobs separated by at most this much unneeded data.
-    public var maxGapBytes: UInt64 = 1 << 20
+    public var maxGapBytes: UInt64 = 512 << 10
     /// Limit the total unwanted data in an archive request, even when it spans many gaps.
     private let maxBatchGapBytes: UInt64 = 4 << 20
 
@@ -830,10 +830,12 @@ public struct CASCInstaller: Sendable {
             alreadyLive.contains(item.key) || writer.contains(item.key)
         }
 
-        // Compare both request layouts against exactly the bytes still needed.
+        // Compare with the 1 MiB preview against exactly the bytes still needed.
+        let baselineMaxGap: UInt64 = 1 << 20
         let (baselineCount, baselineGapBytes): (Int, UInt64)
         do {
-            let baseline = Self.batches(storage, maxBytes: 32 << 20, maxGap: 256 << 10, skip: isStored)
+            let baseline = Self.batches(storage, maxBytes: maxBatchBytes, maxGap: baselineMaxGap,
+                                        maxBatchGap: maxBatchGapBytes, skip: isStored)
             baselineCount = baseline.count
             baselineGapBytes = baseline.reduce(UInt64(0)) { $0 + $1.gapBytes }
         }
@@ -847,6 +849,7 @@ public struct CASCInstaller: Sendable {
         Log.notice(.install, writer.isUpdate ? "storage_update" : "storage_new", nil, [
             "uid": install.uid, "batches": batches.count, "already_stored_bytes": stored,
             "baseline_batches": baselineCount, "baseline_gap_bytes": baselineGapBytes,
+            "baseline_max_gap_bytes": baselineMaxGap, "max_gap_bytes": maxGapBytes,
             "planning_ms": (ContinuousClock.now - planningStarted) / .milliseconds(1),
             "planned_gap_bytes": batches.reduce(UInt64(0)) { $0 + $1.gapBytes },
         ])
