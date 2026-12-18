@@ -157,6 +157,11 @@ func matchesAgentWrittenStorage() throws {
     #expect(batches.map(\.archive) == [0, 0, 1, -1])
     #expect(batches[0].items == [2, 3, 1])     // offsets 0, 100 and 300 (gap 100)
     #expect((batches[0].start, batches[0].end) == (0, 400))
+    #expect(batches[0].gapBytes == 100)
+    let separated = [item(0, 0, 100), item(0, 200, 100), item(0, 400, 100)]
+    let gapLimited = CASCInstaller.batches(separated, maxBytes: 1_000, maxGap: 500, maxBatchGap: 150)
+    #expect(gapLimited.map(\.gapBytes) == [100, 0])
+    #expect(gapLimited.map(\.items) == [[0, 1], [2]])
     #expect(batches[1].start == 10_000)          // gap too big
     #expect(batches[3].items == [5])
     #expect(CASCInstaller.batches(items, maxBytes: 250, maxGap: 500).filter { $0.archive == 0 }.count == 3)

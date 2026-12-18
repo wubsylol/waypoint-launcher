@@ -106,9 +106,11 @@ public struct CASCInstaller: Sendable {
     public var concurrency = 8
     var availableCapacity: @Sendable (URL) throws -> UInt64 = InstallVolume.availableCapacity
     /// Biggest single range request when merging neighbouring blobs.
-    public var maxBatchBytes: UInt64 = 32 << 20
+    public var maxBatchBytes: UInt64 = 64 << 20
     /// Merge blobs separated by at most this much unneeded data.
-    public var maxGapBytes: UInt64 = 256 << 10
+    public var maxGapBytes: UInt64 = 1 << 20
+    /// Limit the total unwanted data in an archive request, even when it spans many gaps.
+    private let maxBatchGapBytes: UInt64 = 4 << 20
 
     public init(product: InstallableProduct, install: ProductInstall, config: ProductConfig,
                 versions: VersionService = VersionService(), store: InstallStateStore = InstallStateStore()) {
@@ -822,38 +824,65 @@ public struct CASCInstaller: Sendable {
 
     private func fetchStorage(_ plan: CASCInstallPlan, writer: CASCStorageWriter, alreadyLive: Set<Key16>, counter: ByteCounter,
                               progress: @escaping @Sendable (UpdateProgress) -> Void) async throws {
+        let planningStarted = ContinuousClock.now
         let storage = plan.storage
+        func isStored(_ item: StorageItem) -> Bool {
+            alreadyLive.contains(item.key) || writer.contains(item.key)
+        }
+
+        // Compare both request layouts against exactly the bytes still needed.
+        let (baselineCount, baselineGapBytes): (Int, UInt64)
+        do {
+            let baseline = Self.batches(storage, maxBytes: 32 << 20, maxGap: 256 << 10, skip: isStored)
+            baselineCount = baseline.count
+            baselineGapBytes = baseline.reduce(UInt64(0)) { $0 + $1.gapBytes }
+        }
         var stored: UInt64 = 0
-        let batches = Self.batches(storage, maxBytes: maxBatchBytes, maxGap: maxGapBytes) { item in
-            guard alreadyLive.contains(item.key) || writer.contains(item.key) else { return false }
+        let batches = Self.batches(storage, maxBytes: maxBatchBytes, maxGap: maxGapBytes, maxBatchGap: maxBatchGapBytes) { item in
+            guard isStored(item) else { return false }
             stored += item.size
             return true
         }
         progress(counter.add(stored))
-        Log.notice(.install, writer.isUpdate ? "storage_update" : "storage_new", nil,
-                   ["uid": install.uid, "batches": batches.count, "already_stored_bytes": stored])
+        Log.notice(.install, writer.isUpdate ? "storage_update" : "storage_new", nil, [
+            "uid": install.uid, "batches": batches.count, "already_stored_bytes": stored,
+            "baseline_batches": baselineCount, "baseline_gap_bytes": baselineGapBytes,
+            "planning_ms": (ContinuousClock.now - planningStarted) / .milliseconds(1),
+            "planned_gap_bytes": batches.reduce(UInt64(0)) { $0 + $1.gapBytes },
+        ])
 
         let started = ContinuousClock.now
         let alreadyCompleted = counter.completed
+        let meter = DownloadSpeed.current
+        let initialReceived = meter?.receivedBytes ?? 0
         var fetched: Duration = .zero
         var verified: Duration = .zero
         var written: Duration = .zero
         var completedBatches = 0
+        var completedGapBytes: UInt64 = 0
         defer {
-            Log.notice(.install, "storage_pipeline", nil, [
+            let elapsed = (ContinuousClock.now - started) / .seconds(1)
+            let received = meter.map { $0.receivedBytes - initialReceived }
+            var fields: [String: any Sendable] = [
                 "uid": install.uid, "batches_written": completedBatches, "batches_planned": batches.count,
-                "bytes_written": counter.completed - alreadyCompleted,
-                "elapsed_ms": (ContinuousClock.now - started) / .milliseconds(1),
+                "bytes_written": counter.completed - alreadyCompleted, "completed_gap_bytes": completedGapBytes,
+                "elapsed_ms": elapsed * 1_000,
                 "fetch_ms_sum": fetched / .milliseconds(1), "verification_ms_sum": verified / .milliseconds(1),
                 "write_ms": written / .milliseconds(1),
-            ])
+            ]
+            if let received, elapsed > 0 {
+                fields["received_payload_bytes"] = received
+                fields["average_payload_mbps"] = Double(received) * 8 / elapsed / 1_000_000
+            }
+            Log.notice(.install, "storage_pipeline", nil, fields)
         }
 
         try await Self.downloadAndWrite(batches, concurrency: concurrency) { batch in
             let items = batch.items.map { storage[Int($0)] }
             let archive = batch.archive >= 0 ? plan.archives[Int(batch.archive)] : nil
-            return try await Self.fetch(items, archive: archive, start: batch.start, end: batch.end, cdn: plan.cdn)
-        } write: { batch in
+            let fetched = try await Self.fetch(items, archive: archive, start: batch.start, end: batch.end, cdn: plan.cdn)
+            return (batch.gapBytes, fetched)
+        } write: { gapBytes, batch in
             fetched += batch.fetchTime
             verified += batch.verificationTime
             let writeStarted = ContinuousClock.now
@@ -866,6 +895,7 @@ public struct CASCInstaller: Sendable {
             }
             written += ContinuousClock.now - writeStarted
             completedBatches += 1
+            completedGapBytes += gapBytes
         }
     }
 
@@ -988,12 +1018,13 @@ public struct CASCInstaller: Sendable {
         var start: UInt64
         var end: UInt64
         var items: [Int32]
+        var gapBytes: UInt64 = 0
     }
 
     /// Groups blobs that sit close together in one CDN archive into single
     /// range requests; files outside archives are fetched one by one. Items
     /// `skip` returns true for (already stored) are left out.
-    static func batches(_ items: [StorageItem], maxBytes: UInt64, maxGap: UInt64,
+    static func batches(_ items: [StorageItem], maxBytes: UInt64, maxGap: UInt64, maxBatchGap: UInt64 = .max,
                         skip: (StorageItem) -> Bool = { _ in false }) -> [Batch] {
         var order = items.indices.filter { items[$0].isInArchive }.map { Int32($0) }
         order.sort { (items[Int($0)].archive, items[Int($0)].offset) < (items[Int($1)].archive, items[Int($1)].offset) }
@@ -1002,14 +1033,17 @@ public struct CASCInstaller: Sendable {
             let item = items[Int(index)]
             if skip(item) { continue }
             let start = UInt64(item.offset), end = UInt64(item.offset) + item.size
-            if var last = result.last, last.archive == item.archive, start >= last.end,
-               start - last.end <= maxGap, end - last.start <= maxBytes {
-                last.end = end
-                last.items.append(index)
-                result[result.count - 1] = last
-            } else {
-                result.append(Batch(archive: item.archive, start: start, end: end, items: [index]))
+            if let last = result.indices.last, result[last].archive == item.archive,
+               start >= result[last].end, end - result[last].start <= maxBytes {
+                let gap = start - result[last].end
+                if gap <= maxGap, gap <= maxBatchGap - result[last].gapBytes {
+                    result[last].end = end
+                    result[last].items.append(index)
+                    result[last].gapBytes += gap
+                    continue
+                }
             }
+            result.append(Batch(archive: item.archive, start: start, end: end, items: [index]))
         }
         for (index, item) in items.enumerated() where !item.isInArchive && !skip(item) {
             result.append(Batch(archive: -1, start: 0, end: 0, items: [Int32(index)]))
