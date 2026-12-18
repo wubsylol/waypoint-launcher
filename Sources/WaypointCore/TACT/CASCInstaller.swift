@@ -833,27 +833,92 @@ public struct CASCInstaller: Sendable {
         Log.notice(.install, writer.isUpdate ? "storage_update" : "storage_new", nil,
                    ["uid": install.uid, "batches": batches.count, "already_stored_bytes": stored])
 
-        try await withThrowingTaskGroup(of: [(StorageItem, Data)].self) { group in
-            var queue = batches.makeIterator()
-            func next() {
-                guard let batch = queue.next() else { return }
-                let items = batch.items.map { storage[Int($0)] }
-                let archive = batch.archive >= 0 ? plan.archives[Int(batch.archive)] : nil
-                group.addTask { try await Self.fetch(items, archive: archive, start: batch.start, end: batch.end, cdn: plan.cdn) }
-            }
-            for _ in 0..<concurrency { next() }
-            while let results = try await group.next() {
-                try Task.checkCancellation()
-                try autoreleasepool {
-                    for (item, blob) in results {
-                        try writer.append(key: item.key, blob: blob, fullKey: item.fullKey)
-                        progress(counter.add(UInt64(blob.count)))
-                    }
-                }
-                next()
-            }
+        let started = ContinuousClock.now
+        let alreadyCompleted = counter.completed
+        var fetched: Duration = .zero
+        var verified: Duration = .zero
+        var written: Duration = .zero
+        var completedBatches = 0
+        defer {
+            Log.notice(.install, "storage_pipeline", nil, [
+                "uid": install.uid, "batches_written": completedBatches, "batches_planned": batches.count,
+                "bytes_written": counter.completed - alreadyCompleted,
+                "elapsed_ms": (ContinuousClock.now - started) / .milliseconds(1),
+                "fetch_ms_sum": fetched / .milliseconds(1), "verification_ms_sum": verified / .milliseconds(1),
+                "write_ms": written / .milliseconds(1),
+            ])
         }
 
+        try await Self.downloadAndWrite(batches, concurrency: concurrency) { batch in
+            let items = batch.items.map { storage[Int($0)] }
+            let archive = batch.archive >= 0 ? plan.archives[Int(batch.archive)] : nil
+            return try await Self.fetch(items, archive: archive, start: batch.start, end: batch.end, cdn: plan.cdn)
+        } write: { batch in
+            fetched += batch.fetchTime
+            verified += batch.verificationTime
+            let writeStarted = ContinuousClock.now
+            try autoreleasepool {
+                for (item, blob) in batch.blobs {
+                    try Task.checkCancellation()
+                    try writer.append(key: item.key, blob: blob, fullKey: item.fullKey)
+                    progress(counter.add(UInt64(blob.count)))
+                }
+            }
+            written += ContinuousClock.now - writeStarted
+            completedBatches += 1
+        }
+    }
+
+    /// Keep fetches running while a single caller writes completed batches.
+    /// Each extra batch consumes one credit until a write completes.
+    static func downloadAndWrite<Batch: Sendable, Result: Sendable>(
+        _ batches: [Batch], concurrency: Int,
+        fetch: @escaping @Sendable (Batch) async throws -> Result,
+        write: (Result) throws -> Void
+    ) async throws {
+        let results = AsyncThrowingStream<Result, Error>.makeStream()
+        let credits = AsyncStream<Void>.makeStream()
+        for _ in 0..<2 { credits.continuation.yield(()) }
+
+        try await withThrowingTaskGroup(of: Void.self) { pipeline in
+            pipeline.addTask {
+                do {
+                    try await withThrowingTaskGroup(of: Result.self) { downloads in
+                        var pending = batches.makeIterator()
+                        var credit = credits.stream.makeAsyncIterator()
+                        for _ in 0..<max(1, concurrency) {
+                            guard let batch = pending.next() else { break }
+                            downloads.addTask { try await fetch(batch) }
+                        }
+                        while let result = try await downloads.next() {
+                            try Task.checkCancellation()
+                            guard case .enqueued = results.continuation.yield(result) else { throw CancellationError() }
+                            if let batch = pending.next() {
+                                guard await credit.next() != nil else { throw CancellationError() }
+                                try Task.checkCancellation()
+                                downloads.addTask { try await fetch(batch) }
+                            }
+                        }
+                    }
+                    results.continuation.finish()
+                } catch {
+                    results.continuation.finish(throwing: error)
+                    throw error
+                }
+            }
+
+            defer {
+                credits.continuation.finish()
+                results.continuation.finish()
+            }
+            for try await result in results.stream {
+                try Task.checkCancellation()
+                try write(result)
+                credits.continuation.yield(())
+            }
+            try Task.checkCancellation()
+            try await pipeline.waitForAll()
+        }
     }
 
     /// Which loose files to download and delete. A fresh install downloads
@@ -954,7 +1019,14 @@ public struct CASCInstaller: Sendable {
 
     /// Downloads one batch and checks every blob. Blobs are slices of the
     /// memory-mapped download, not copies.
-    static func fetch(_ items: [StorageItem], archive: String?, start: UInt64, end: UInt64, cdn: CDNClient) async throws -> [(StorageItem, Data)] {
+    private struct FetchedBatch: Sendable {
+        let blobs: [(StorageItem, Data)]
+        let fetchTime: Duration
+        let verificationTime: Duration
+    }
+
+    private static func fetch(_ items: [StorageItem], archive: String?, start: UInt64, end: UInt64, cdn: CDNClient) async throws -> FetchedBatch {
+        let started = ContinuousClock.now
         let file: URL
         if let archive {
             file = try await cdn.download(.data, archive, range: start...(end - 1))
@@ -962,7 +1034,9 @@ public struct CASCInstaller: Sendable {
             file = try await cdn.download(items[0].kind, items[0].key.hex)
         }
         defer { try? FileManager.default.removeItem(at: file) } // the mapping outlives the name
-        return try autoreleasepool { try check(items, in: file, start: start) }
+        let downloaded = ContinuousClock.now
+        let blobs = try autoreleasepool { try check(items, in: file, start: start) }
+        return FetchedBatch(blobs: blobs, fetchTime: downloaded - started, verificationTime: ContinuousClock.now - downloaded)
     }
 
     private static func check(_ items: [StorageItem], in file: URL, start: UInt64) throws -> [(StorageItem, Data)] {
