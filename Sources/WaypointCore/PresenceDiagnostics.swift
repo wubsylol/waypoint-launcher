@@ -1,7 +1,8 @@
 import Foundation
 
-/// Opt-in local viewer row. No IDs; never persisted or included in diagnostics.
+/// Opt-in local viewer row. Never persisted or included in diagnostics.
 public struct FriendPresenceRow: Equatable, Sendable {
+    public let accountID: UInt64?
     public let battleTag: String?
     public let status: String
     public let games: [String]
@@ -30,8 +31,8 @@ public struct FriendPresenceRow: Equatable, Sendable {
         if lhs.isInGame != rhs.isInGame { return lhs.isInGame }
         return (lhs.battleTag ?? "").localizedStandardCompare(rhs.battleTag ?? "") == .orderedAscending
     }
-    public init(battleTag: String?, status: String, games: [String], activity: String?) {
-        self.battleTag = battleTag; self.status = status; self.games = games; self.activity = activity
+    public init(battleTag: String?, status: String, games: [String], activity: String?, accountID: UInt64? = nil) {
+        self.battleTag = battleTag; self.status = status; self.games = games; self.activity = activity; self.accountID = accountID
     }
 }
 

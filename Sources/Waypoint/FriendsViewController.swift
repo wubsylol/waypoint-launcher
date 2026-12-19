@@ -36,6 +36,12 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     private let list = FriendsListStack()
     private let offline = NSButton()
     private var snapshotComplete = false
+    private var friendsPanel: NSStackView?
+    private let chat = FriendsChatView(frame: .zero)
+    private var conversation: (id: UInt64, tag: String)?
+    private var chatMessages: [FriendWhisper] = []
+    private var chatTask: Task<Void, Never>?
+    private var chatGeneration = UUID()
 
     init(model: AppModel) { self.model = model; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -91,7 +97,17 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
             list.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
             scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
         ])
-        view = root
+        friendsPanel = root
+        chat.isHidden = true
+        chat.back.target = self; chat.back.action = #selector(backToFriends)
+        chat.refresh.target = self; chat.refresh.action = #selector(loadChat)
+        chat.send.target = self; chat.send.action = #selector(sendChat)
+        let panels = NSStackView(views: [root, chat])
+        panels.orientation = .vertical
+        panels.alignment = .leading
+        root.widthAnchor.constraint(equalTo: panels.widthAnchor).isActive = true
+        chat.widthAnchor.constraint(equalTo: panels.widthAnchor).isActive = true
+        view = panels
         observeChanges { [weak self] in
             guard let self else { return }
             self.accountChanged()
@@ -116,7 +132,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     }
 
     private func updateRefreshButton() {
-        let available = !isDemo && model.activeAccount != nil && task == nil && liveTask == nil
+        let available = !isDemo && model.activeAccount != nil && task == nil && liveTask == nil && chatTask == nil
             && !model.isSigningIn && !model.experimentalFriendsCleanupUnconfirmed
         refresh.isEnabled = available
         reconnect.isHidden = !isFriendsOpen || !available
@@ -170,6 +186,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         account.stringValue = active?.displayName ?? "Not signed in"
         account.toolTip = active?.displayName
         guard owner != active?.id else { return }
+        resetChat()
         stopLive()
         task?.cancel(); rows = []; lastRefresh = nil; snapshotComplete = false
         owner = active?.id; notice.stringValue = ""; search.stringValue = ""
@@ -183,7 +200,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         _ = view
         let alreadyOpen = isFriendsOpen
         isFriendsOpen = true
-        guard !alreadyOpen, !isDemo, task == nil, let accountID = model.activeAccount?.id,
+        guard !alreadyOpen, !isDemo, task == nil, chatTask == nil, conversation == nil, let accountID = model.activeAccount?.id,
               !model.isSigningIn, !model.isPreparingToQuit, !model.experimentalFriendsCleanupUnconfirmed else { return }
         if liveTask != nil {
             reconnectAfterStop = true
@@ -263,7 +280,98 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
 
     func stopWatching() {
         isFriendsOpen = false
+        resetChat()
         stopLive()
+    }
+
+    @objc private func openChat(_ sender: FriendChatButton) {
+        guard let target = sender.row, let id = target.accountID, let tag = target.battleTag,
+              isFriendsOpen, chatTask == nil, task == nil, statusTask == nil,
+              !model.experimentalFriendsCleanupUnconfirmed else { return }
+        stopLive()
+        conversation = (id, tag)
+        chat.title.stringValue = tag
+        friendsPanel?.isHidden = true
+        chat.isHidden = false
+        loadChat()
+    }
+
+    @objc private func backToFriends() {
+        resetChat()
+        if chatTask == nil, isFriendsOpen {
+            isFriendsOpen = false
+            refreshWhenOpened()
+        }
+    }
+
+    private func resetChat() {
+        guard conversation != nil else { return }
+        chatGeneration = UUID()
+        conversation = nil
+        chatMessages = []
+        chat.composer.stringValue = ""
+        chat.show([], peer: "")
+        chat.isHidden = true
+        friendsPanel?.isHidden = false
+    }
+
+    @objc private func loadChat() { runChat(text: nil) }
+    @objc private func sendChat() {
+        guard chat.send.isEnabled else { return }
+        runChat(text: chat.composer.stringValue)
+    }
+
+    private func runChat(text: String?) {
+        guard let conversation, let owner, chatTask == nil, !model.experimentalFriendsCleanupUnconfirmed else { return }
+        let generation = chatGeneration
+        chat.setState(busy: true, available: true, feedback: text == nil ? "Loading recent messages…" : "Sending…")
+        chatTask = Task {
+            defer {
+                chatTask = nil
+                updateRefreshButton()
+                if self.conversation == nil, model.experimentalFriendsCleanupUnconfirmed {
+                    notice.stringValue = "Battle.net did not confirm that the chat session closed."
+                }
+                render()
+                if self.conversation == nil, isFriendsOpen {
+                    isFriendsOpen = false
+                    refreshWhenOpened()
+                }
+            }
+            await liveTask?.value
+            guard generation == chatGeneration, isFriendsOpen else { return }
+            do {
+                let result = try await model.experimentalFriendWhisper(accountID: owner, peer: conversation.id, text: text) {
+                    self.chatGeneration == generation && self.isFriendsOpen
+                }
+                guard generation == chatGeneration else { return }
+                var feedback = ""
+                if let failure = result.failure {
+                    feedback = switch failure {
+                    case .invalidMessage: "Enter a message of up to 255 bytes."
+                    case .refused(let code): "Battle.net declined the request (\(code))."
+                    case .sendUnconfirmed: "Delivery is uncertain. Refresh before sending again."
+                    case .unavailable: "Battle.net messaging is unavailable."
+                    }
+                    if case .sendUnconfirmed = failure { chat.composer.stringValue = "" }
+                } else if text == nil, !result.cleanupUnconfirmed {
+                    chatMessages = result.messages
+                    if chatMessages.isEmpty { feedback = "No recent messages." }
+                } else if text != nil {
+                    chatMessages += result.messages.filter { !chatMessages.contains($0) }
+                    chat.composer.stringValue = ""
+                }
+                if result.cleanupUnconfirmed {
+                    feedback += (feedback.isEmpty ? "" : "\n") + "Battle.net did not confirm that the chat session closed."
+                }
+                chat.show(chatMessages, peer: conversation.tag)
+                chat.setState(busy: false, available: !result.cleanupUnconfirmed, feedback: feedback)
+            } catch {
+                guard generation == chatGeneration else { return }
+                let feedback = (error as? FriendsPanelFailure)?.message ?? "Couldn’t connect to Battle.net messaging."
+                chat.setState(busy: false, available: !model.experimentalFriendsCleanupUnconfirmed, feedback: feedback)
+            }
+        }
     }
 
     private func stopLive() {
@@ -286,7 +394,8 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     }
 
     @objc private func refreshFriends() {
-        guard !isDemo, liveTask == nil, task == nil, let active = model.activeAccount else { return }
+        guard !isDemo, liveTask == nil, task == nil, chatTask == nil, conversation == nil,
+              let active = model.activeAccount else { return }
         owner = active.id
         refresh.isEnabled = false; spinner.startAnimation(nil)
         // Retain existing rows as an explicitly dated snapshot during refresh.
@@ -421,6 +530,21 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         }
         let stack = NSStackView(views: [avatar, text]); stack.spacing = 10; stack.alignment = .centerY
         stack.edgeInsets = NSEdgeInsets(top: 7, left: 10, bottom: 7, right: 10)
+        let canChat = row.accountID != nil && row.battleTag != nil
+        if canChat {
+            let button = FriendChatButton()
+            button.row = row
+            button.image = NSImage(systemSymbolName: "bubble.left", accessibilityDescription: "Message")
+            button.imagePosition = .imageOnly
+            button.isBordered = false
+            button.target = self; button.action = #selector(openChat(_:))
+            button.setAccessibilityLabel("Message \(row.battleTag ?? "")")
+            button.toolTip = "Message"
+            button.isEnabled = task == nil && chatTask == nil && !model.experimentalFriendsCleanupUnconfirmed
+            button.widthAnchor.constraint(equalToConstant: 26).isActive = true
+            stack.addArrangedSubview(button)
+        }
+        let chatWidth: CGFloat = canChat ? 36 : 0
         if row.isInGame {
             let icon = ProductIconView()
             icon.letter = String(row.visibleTitles.first?.prefix(1) ?? "G")
@@ -448,15 +572,19 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
                 ])
                 banner.show(picture: picture)
             }
-            text.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -104).isActive = true
+            text.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -104 - chatWidth).isActive = true
             add(cell)
         } else {
-            text.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -64).isActive = true
+            text.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -64 - chatWidth).isActive = true
             add(stack)
         }
         text.setContentHuggingPriority(.defaultLow, for: .horizontal)
     }
 
+}
+
+@MainActor private final class FriendChatButton: NSButton {
+    var row: FriendPresenceRow?
 }
 
 @MainActor private final class FriendsMonogram: NSView {

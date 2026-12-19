@@ -17,7 +17,7 @@ public final class NativeGameAccounts {
             }
         }
     }
-    private enum ReplyKind { case native, friends, sessionDiagnostic, applicationCredential, presenceQuery, sessionLifecycle }
+    private enum ReplyKind { case native, friends, sessionDiagnostic, applicationCredential, presenceQuery, sessionLifecycle, whisper }
     public private(set) var authenticatedProfile: NativeAccountProfile?
     private typealias W = BGSWire
     private var recordsDiagnostics = false
@@ -389,6 +389,81 @@ public final class NativeGameAccounts {
             try Task.checkCancellation()
             let (header, body) = try await receive()
             try notification(header, body)
+        }
+    }
+
+    /// A single conversation operation. The desktop session is verified before
+    /// use and destroyed on the same connection. An ambiguous send is never retried.
+    public func applicationWhisper(token: LoginToken, build: UInt64, applicationBuild: UInt64, region: Region,
+                                   peer: UInt64, text: String?, stillRequested: @MainActor () -> Bool) async throws -> FriendWhisperResult {
+        try await applicationWhisper(token: token, build: build, applicationBuild: applicationBuild, region: region,
+            peer: peer, text: text, client: NativeGameAccounts(), stillRequested: stillRequested)
+    }
+
+    func applicationWhisper(token: LoginToken, build: UInt64, applicationBuild: UInt64, region: Region,
+                            peer: UInt64, text: String?, client: NativeGameAccounts,
+                            stillRequested: @MainActor () -> Bool) async throws -> FriendWhisperResult {
+        guard peer > 0, peer != UInt64(token.accountID), stillRequested() else { throw FriendWhisperFailure.unavailable }
+        let request = try text.map { try FriendWhispers.send(peer: peer, text: $0) } ?? FriendWhispers.history(peer: peer)
+        let credential = try await issueApplicationCredential(token: token, build: build, region: region)
+        guard stillRequested() else { throw FriendWhisperFailure.unavailable }
+        client.inspectsAuthenticationContext = true
+        client.usesAuthenticatedClientID = true
+        client.inspectsApplicationHandle = true
+        client.capturesApplicationHandle = true
+        return try await client.withAuthenticatedSession(token: credential, build: applicationBuild, region: region,
+                                                         titleID: 0x417070) {
+            guard stillRequested(), let record = client.applicationLogonRecord,
+                  let context = client.logonNotificationClientID else { throw FriendWhisperFailure.unavailable }
+            let lifecycle = try ApplicationSessionLifecycle(owner: client.expectedOwner, record: record, context: context)
+            client.sessionLifecycle = lifecycle
+            defer { client.sessionLifecycle = nil; client.applicationLogonRecord = nil }
+            var result = FriendWhisperResult()
+            var sendSubmitted = false
+            do {
+                lifecycle.markSubmitted()
+                let response = try await client.call(hash: 0x7b37d770, method: 1,
+                    body: lifecycle.request, replyKind: .sessionLifecycle)
+                try lifecycle.acceptCreationResponse(response)
+                while !lifecycle.confirmed {
+                    let (header, body) = try await client.receive()
+                    try client.notification(header, body)
+                }
+                let roster = try await client.readFriends(protocolVersion: .authenticatedContext, fetchNames: false)
+                guard roster.contains(where: { UInt64($0.id) == peer }), stillRequested() else {
+                    throw FriendWhisperFailure.unavailable
+                }
+                _ = try await client.call(hash: FriendWhispers.service, method: 1, replyKind: .whisper)
+                guard stillRequested(), lifecycle.confirmed, !lifecycle.report.destructionCallbackVerified else {
+                    throw FriendWhisperFailure.unavailable
+                }
+                sendSubmitted = text != nil
+                let reply = try await client.call(hash: FriendWhispers.service, method: text == nil ? 3 : 4,
+                    body: request, replyKind: .whisper)
+                do {
+                    result.messages = try FriendWhispers.decode(reply, owner: client.expectedOwner, peer: peer, sent: sendSubmitted)
+                } catch {
+                    throw sendSubmitted ? FriendWhisperFailure.sendUnconfirmed : .unavailable
+                }
+            } catch {
+                if let failure = error as? FriendWhisperFailure { result.failure = failure }
+                else if case ApplicationSessionTestFailure.refused(let code) = error { result.failure = .refused(code) }
+                else { result.failure = sendSubmitted ? .sendUnconfirmed : .unavailable }
+                lifecycle.recordFailure(error)
+            }
+            if lifecycle.canDestroy, !client.closed, !Task.isCancelled {
+                do {
+                    try lifecycle.markDestroySubmitted()
+                    _ = try await client.call(hash: 0x7b37d770, method: 3, replyKind: .sessionLifecycle)
+                    try lifecycle.acceptDestroyResponse()
+                    try await client.observeSessionDestruction(lifecycle)
+                } catch { lifecycle.recordFailure(error) }
+            }
+            let report = lifecycle.report
+            result.cleanupUnconfirmed = (report.creationResponseVerified || report.outcome.contains("cleanup unconfirmed"))
+                && !(report.destroyRequestAccepted && report.destructionCallbackVerified)
+            if result.cleanupUnconfirmed, text == nil { result.messages = [] }
+            return result
         }
     }
 
@@ -930,7 +1005,7 @@ public final class NativeGameAccounts {
             try lifecycle.validateContext(logonNotificationClientID)
         }
         var clientID: String?
-        if (replyKind == .friends || replyKind == .sessionDiagnostic || replyKind == .presenceQuery || replyKind == .sessionLifecycle), usesAuthenticatedClientID {
+        if (replyKind == .friends || replyKind == .sessionDiagnostic || replyKind == .presenceQuery || replyKind == .sessionLifecycle || replyKind == .whisper), usesAuthenticatedClientID {
             guard loggedIn, let rawIdentity = logonNotificationClientID,
                   let identity = String(data: rawIdentity, encoding: .utf8),
                   !identity.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
@@ -947,7 +1022,7 @@ public final class NativeGameAccounts {
             let (header, response) = try await receive()
             if try W.uint(header, 1) == 254 {
                 guard try W.uint(header, 3) == token else { throw Failure.unavailable }
-                if (replyKind == .friends || replyKind == .sessionDiagnostic || replyKind == .presenceQuery || replyKind == .sessionLifecycle), usesAuthenticatedClientID, header[13] != nil {
+                if (replyKind == .friends || replyKind == .sessionDiagnostic || replyKind == .presenceQuery || replyKind == .sessionLifecycle || replyKind == .whisper), usesAuthenticatedClientID, header[13] != nil {
                     guard boundedHeaderClientID(header) == logonNotificationClientID else { throw Failure.owner }
                 }
                 let status = try W.uint(header, 6, default: 0)
@@ -959,6 +1034,7 @@ public final class NativeGameAccounts {
                     case .applicationCredential: throw ApplicationCredentialFailure.refused(status)
                     case .presenceQuery: throw PresenceQueryFailure.refused(status)
                     case .sessionLifecycle: throw ApplicationSessionTestFailure.refused(status)
+                    case .whisper: throw FriendWhisperFailure.refused(status)
                     }
                 }
                 if inspectsAuthenticationContext, hash == 0xc02f8216, method == 1 {
@@ -972,6 +1048,9 @@ public final class NativeGameAccounts {
     }
     private func notification(_ header: W.Message, _ body: Data) throws {
         let hash = try W.uint(header, 11), method = try W.uint(header, 2) & 0x3fff_ffff
+        // This first chat implementation reads the requested conversation on
+        // demand. Ignore transient listener events during its short session.
+        if hash == UInt64(FriendWhispers.listener), sessionLifecycle?.confirmed == true { return }
         if hash == 0xbca72135, let lifecycle = sessionLifecycle {
             let context = header[13] == nil ? nil : boundedHeaderClientID(header)
             guard header[13] == nil || context != nil else { throw ApplicationSessionTestFailure.identity }

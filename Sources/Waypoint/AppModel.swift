@@ -214,6 +214,23 @@ final class AppModel {
         return report
     }
 
+    func experimentalFriendWhisper(accountID: String, peer: UInt64, text: String?,
+                                   stillRequested: @MainActor () -> Bool) async throws -> FriendWhisperResult {
+        guard !isSigningIn, experimentalFriendsWatch == nil,
+              !experimentalFriendsCleanupUnconfirmed else { throw FriendsPanelFailure.unavailable }
+        func isCurrent() -> Bool {
+            stillRequested() && activeAccount?.id == accountID && running.isEmpty && !hasOtherSignInWork && !isPreparingToQuit
+        }
+        guard isCurrent() else { throw FriendsPanelFailure.unavailable }
+        isRefreshingExperimentalFriends = true
+        defer { isRefreshingExperimentalFriends = false }
+        let access = try await experimentalFriendsAccess(accountID: accountID)
+        let result = try await NativeGameAccounts().applicationWhisper(token: access.token, build: access.gameBuild,
+            applicationBuild: access.appBuild, region: .us, peer: peer, text: text, stillRequested: isCurrent)
+        if result.cleanupUnconfirmed { experimentalFriendsCleanupUnconfirmed = true }
+        return result
+    }
+
     @ObservationIgnored private var experimentalFriendsWatch: Task<Void, Error>?
 
     func watchExperimentalFriends(accountID: String,
@@ -1047,7 +1064,11 @@ final class AppModel {
     /// Only one sign-in at a time: the login window and the hidden web view
     /// each serve a single request.
     var isSigningIn: Bool {
-        isAddingAccount || isManagingSavedLogin || isSelectingGameAccount || isRefreshingNativeProfile || isRefreshingExperimentalFriends || phases.values.contains {
+        isRefreshingExperimentalFriends || hasOtherSignInWork
+    }
+
+    private var hasOtherSignInWork: Bool {
+        isAddingAccount || isManagingSavedLogin || isSelectingGameAccount || isRefreshingNativeProfile || phases.values.contains {
             switch $0 { case .signingIn, .preparingWindows, .launching: true; default: false }
         }
     }

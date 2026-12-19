@@ -20,7 +20,7 @@ public enum BattleNetOwnStatusFailure: Error {
     case unconfirmed
 }
 
-/// Connection-scoped friend presence. The view gets labels and titles, never service IDs.
+/// Connection-scoped friend presence. Account IDs are used only for local conversation routing.
 struct LiveFriendPresence {
     typealias W = BGSWire
 
@@ -149,7 +149,7 @@ struct LiveFriendPresence {
     var rows: [FriendPresenceRow] {
         roster.map { id, friend in
             guard let account = accounts[id], account.receivedInitialState || !account.onlineGames.isEmpty else {
-                return FriendPresenceRow(battleTag: friend.battleTag, status: "Status unavailable", games: [], activity: nil)
+                return FriendPresenceRow(battleTag: friend.battleTag, status: "Status unavailable", games: [], activity: nil, accountID: id)
             }
             let online = Set(account.onlineGames.values).filter { games[$0]?.isOnline != false }
             let titles = Set(online.map {
@@ -160,7 +160,7 @@ struct LiveFriendPresence {
             else if account.busy { status = "Busy" }
             else if account.away || online.allSatisfy({ games[$0]?.away == true }) { status = "Away" }
             else { status = "Online" }
-            return FriendPresenceRow(battleTag: friend.battleTag, status: status, games: titles, activity: nil)
+            return FriendPresenceRow(battleTag: friend.battleTag, status: status, games: titles, activity: nil, accountID: id)
         }.sorted(by: FriendPresenceRow.inGameFirst)
     }
 

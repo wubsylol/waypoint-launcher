@@ -59,8 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         (friendsWindow?.contentViewController as? FriendsViewController)?.stopWatching()
         if model.isRefreshingExperimentalFriends {
             let alert = NSAlert()
-            alert.messageText = "Friends is still refreshing"
-            alert.informativeText = "Wait for the refresh and connection cleanup to finish before quitting."
+            alert.messageText = "Friends is still connected"
+            alert.informativeText = "Wait for the current request and connection cleanup to finish before quitting."
             alert.addButton(withTitle: "Keep Waypoint Open")
             alert.runModal()
             return .terminateCancel

@@ -836,6 +836,87 @@ private func appLifecycleNotification(_ method: UInt64, identity: Data = appLife
         hash: 0xbca72135, clientID: context)
 }
 
+@Test(arguments: [false, true])
+@MainActor func friendWhisperUsesVerifiedSessionAndClosesAfterTheRequest(sending: Bool) async throws {
+    typealias Wire = BGSWire
+    let source = AccountTestTransport(applicationIssuanceReplies())
+    let message = Wire.bytes(1, Wire.number(1, 100) + Wire.number(2, 1))
+        + Wire.number(2, sending ? 123 : 42) + Wire.number(3, sending ? 42 : 123) + Wire.text(5, "Fixture only")
+    let replies = appLifecycleAuthReplies() + [
+        accountFrame(token: 2, body: Wire.bytes(1, appLifecycleIdentity())),
+        appLifecycleNotification(1),
+        accountFrame(token: 3, body: friendPage(42, tag: "Example#1234")),
+        accountFrame(token: 4),
+        accountFrame(token: 5, body: Wire.bytes(1, message)),
+        accountFrame(token: 6),
+        appLifecycleNotification(2),
+    ]
+    let target = AccountTestTransport(replies.reduce(Data(), +))
+    let result = try await NativeGameAccounts(transport: source).applicationWhisper(token: accountTestToken,
+        build: 70938, applicationBuild: 17986, region: .us, peer: 42, text: sending ? "Fixture only" : nil,
+        client: NativeGameAccounts(transport: target), stillRequested: { true })
+    #expect(result.failure == nil && !result.cleanupUnconfirmed)
+    #expect(result.messages.map(\.text) == ["Fixture only"])
+    #expect(result.messages.map(\.sentByMe) == [sending])
+    #expect(target.cancelled)
+    let methods = try target.sentPackets.map { packet in
+        let length = Int(packet[0]) * 256 + Int(packet[1])
+        let header = try Wire.decode(Data(packet.dropFirst(2).prefix(length)))
+        return (try Wire.uint(header, 11, default: 0), try Wire.uint(header, 2))
+    }
+    let whisperMethods = methods.filter { $0.0 == UInt64(FriendWhispers.service) }.map(\.1)
+    #expect(whisperMethods == [1, sending ? 4 : 3])
+    #expect(methods.last?.0 == 0x7b37d770 && methods.last?.1 == 3)
+}
+
+@Test @MainActor func friendWhisperDoesNotSendAfterConversationCloses() async throws {
+    typealias Wire = BGSWire
+    let source = AccountTestTransport(applicationIssuanceReplies())
+    let replies = appLifecycleAuthReplies() + [
+        accountFrame(token: 2, body: Wire.bytes(1, appLifecycleIdentity())),
+        appLifecycleNotification(1),
+        accountFrame(token: 3, body: friendPage(42, tag: "Example#1234")),
+        accountFrame(token: 4),
+        accountFrame(token: 5),
+        appLifecycleNotification(2),
+    ]
+    let target = AccountTestTransport(replies.reduce(Data(), +))
+    let result = try await NativeGameAccounts(transport: source).applicationWhisper(token: accountTestToken,
+        build: 70938, applicationBuild: 17986, region: .us, peer: 42, text: "Fixture only",
+        client: NativeGameAccounts(transport: target), stillRequested: { target.sends < 5 })
+    guard case .unavailable? = result.failure else { Issue.record("Expected send to be stopped"); return }
+    #expect(!result.cleanupUnconfirmed)
+    #expect(target.sentPackets.count == 6)
+    let packet = try #require(target.sentPackets.last)
+    let length = Int(packet[0]) * 256 + Int(packet[1])
+    let header = try Wire.decode(Data(packet.dropFirst(2).prefix(length)))
+    #expect(try Wire.uint(header, 11) == 0x7b37d770)
+    #expect(try Wire.uint(header, 2) == 3)
+}
+
+@Test @MainActor func friendWhisperMissingSendReplyIsNotRetried() async throws {
+    typealias Wire = BGSWire
+    let source = AccountTestTransport(applicationIssuanceReplies())
+    let target = AccountTestTransport((appLifecycleAuthReplies() + [
+        accountFrame(token: 2, body: Wire.bytes(1, appLifecycleIdentity())),
+        appLifecycleNotification(1),
+        accountFrame(token: 3, body: friendPage(42, tag: "Example#1234")),
+        accountFrame(token: 4),
+    ]).reduce(Data(), +))
+    let result = try await NativeGameAccounts(transport: source).applicationWhisper(token: accountTestToken,
+        build: 70938, applicationBuild: 17986, region: .us, peer: 42, text: "Fixture only",
+        client: NativeGameAccounts(transport: target), stillRequested: { true })
+    guard case .sendUnconfirmed? = result.failure else { Issue.record("Expected uncertain delivery"); return }
+    #expect(result.messages.isEmpty && result.cleanupUnconfirmed)
+    let methods = try target.sentPackets.compactMap { packet -> UInt64? in
+        let length = Int(packet[0]) * 256 + Int(packet[1])
+        let header = try Wire.decode(Data(packet.dropFirst(2).prefix(length)))
+        guard try Wire.uint(header, 11, default: 0) == UInt64(FriendWhispers.service) else { return nil }
+        return try Wire.uint(header, 2)
+    }
+    #expect(methods == [1, 4])
+}
+
 @Test func appLifecycleValidatesReplyAndCallbackInEitherOrder() throws {
     for callbackFirst in [true, false] {
         let model = try ApplicationSessionLifecycle(owner: 123, record: BGSWire.decode(appLifecycleRecord()),
