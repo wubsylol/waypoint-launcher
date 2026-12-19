@@ -37,8 +37,9 @@ Opening the pop-out now tries a read-only subscription on a single authenticated
 connection. The listener loads the roster, follows friend accounts and their
 active game accounts, and applies server updates in memory. It closes on window
 close, minimize, app hide, account change, or a game launch from Waypoint. A
-dropped connection marks the last list's statuses unavailable. Reopening starts
-a new connection.
+dropped connection retains the last confirmed list with its snapshot time.
+Reconnect or reopening the window starts a fresh subscription. The log
+reports connection stages and subscription counts without friend data.
 
 The live listener uses the existing saved-login checks and creates no explicit
 desktop presence session. It does not publish the signed-in user's status. If

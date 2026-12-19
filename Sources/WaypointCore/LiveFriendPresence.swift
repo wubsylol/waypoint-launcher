@@ -84,7 +84,7 @@ struct LiveFriendPresence {
             case 1 where entity == .account(entity.low) && roster[entity.low] != nil:
                 var account = initial ? Account() : accounts[entity.low, default: Account()]
                 if initial { account.receivedInitialState = true }
-                for (field, slot, value) in try Self.operations(state, group: 1) {
+                for (field, slot, value) in try Self.operations(state, group: 1, fields: [3, 7, 11]) {
                     switch field {
                     case 3:
                         let game = try value.map { try Entity(W.data($0, 10)) }
@@ -98,7 +98,7 @@ struct LiveFriendPresence {
                 accounts[entity.low] = account
             case 2 where subscribed.contains(entity):
                 var game = initial ? Game() : games[entity, default: Game()]
-                for (field, _, value) in try Self.operations(state, group: 2) {
+                for (field, _, value) in try Self.operations(state, group: 2, fields: [1, 3, 10]) {
                     switch field {
                     case 1: game.isOnline = try Self.flag(value)
                     case 3:
@@ -144,15 +144,17 @@ struct LiveFriendPresence {
         }
     }
 
-    private static func operations(_ state: W.Message, group: UInt64) throws -> [(UInt64, UInt64, W.Message?)] {
+    private static func operations(_ state: W.Message, group: UInt64, fields: Set<UInt64>) throws -> [(UInt64, UInt64, W.Message?)] {
         try messages(state, 2).compactMap { operation in
             let field = try W.decode(W.data(operation, 1))
             let key = try W.decode(W.data(field, 1))
             guard try W.uint(key, 1) == 0x424e, try W.uint(key, 2) == group else { return nil }
+            let number = try W.uint(key, 3)
+            guard fields.contains(number) else { return nil }
             let operationType = try W.uint(operation, 2, default: 0)
             guard operationType <= 1 else { return nil }
             let value = try operationType == 1 ? nil : W.decode(W.data(field, 2))
-            return (try W.uint(key, 3), try W.uint(key, 4, default: 0), value)
+            return (number, try W.uint(key, 4, default: 0), value)
         }
     }
 

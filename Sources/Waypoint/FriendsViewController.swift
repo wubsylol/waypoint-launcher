@@ -25,6 +25,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     private let notice = NSTextField(wrappingLabelWithString: "")
     private let search = NSSearchField()
     private let refresh = NSButton()
+    private let reconnect = NSButton(title: "Reconnect", target: nil, action: nil)
     private let spinner = NSProgressIndicator.spinner()
     private let list = FriendsListStack()
     private let offline = NSButton()
@@ -44,8 +45,11 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         refresh.bezelStyle = .texturedRounded; refresh.imagePosition = .imageOnly
         refresh.target = self; refresh.action = #selector(refreshFriends)
         refresh.toolTip = "Load a friends snapshot. Close Blizzard games and Battle.net on all devices first."
-        refresh.setAccessibilityLabel("Refresh friends")
-        let heading = NSStackView(views: [title, badge, NSView(), spinner, refresh]); heading.spacing = 8
+        refresh.setAccessibilityLabel("Load Friends Snapshot")
+        reconnect.target = self
+        reconnect.action = #selector(reconnectFriends)
+        reconnect.isHidden = true
+        let heading = NSStackView(views: [title, badge, NSView(), spinner, reconnect, refresh]); heading.spacing = 8
         search.placeholderString = "Search friends"; search.delegate = self
         notice.font = .systemFont(ofSize: 12); notice.textColor = .secondaryLabelColor
         notice.maximumNumberOfLines = 0
@@ -89,8 +93,16 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     }
 
     private func updateRefreshButton() {
-        refresh.isEnabled = !isDemo && model.activeAccount != nil && task == nil && liveTask == nil
+        let available = !isDemo && model.activeAccount != nil && task == nil && liveTask == nil
             && !model.isSigningIn && !model.experimentalFriendsCleanupUnconfirmed
+        refresh.isEnabled = available
+        reconnect.isHidden = !isFriendsOpen || !available
+    }
+
+    @objc private func reconnectFriends() {
+        guard isFriendsOpen, liveTask == nil else { return }
+        isFriendsOpen = false
+        refreshWhenOpened()
     }
 
     private func accountChanged() {
@@ -149,12 +161,27 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
                 }
             } catch {
                 guard generation == self.liveGeneration else { return }
+                let wasLive = self.isLive
                 self.markLiveUnavailable()
-                self.notice.stringValue = (error as? FriendsPanelFailure)?.message
-                    ?? "Live updates disconnected. Refresh for a snapshot, or reopen Friends to reconnect."
+                self.notice.stringValue = Self.liveFailureMessage(error, receivedData: wasLive)
             }
         }
         updateRefreshButton()
+    }
+
+    private static func liveFailureMessage(_ error: Error, receivedData: Bool) -> String {
+        switch error {
+        case let failure as FriendsPanelFailure: failure.message
+        case FriendSnapshotFailure.requestRejected(let code), PresenceQueryFailure.refused(let code):
+            "Battle.net declined the live subscription (\(code)). You can load a snapshot."
+        case NativeGameAccounts.Failure.owner:
+            "The live connection returned a different account. Reconnect to try again."
+        case is BGSWire.Failure:
+            "The live connection returned an unexpected response. You can load a snapshot."
+        default:
+            receivedData ? "Live updates stopped. Reconnect to update these statuses."
+                : "No live status arrived. Reconnect or load a snapshot."
+        }
     }
 
     func stopWatching() {
@@ -173,8 +200,8 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
 
     private func markLiveUnavailable() {
         isLive = false
-        rows = rows.map { FriendPresenceRow(battleTag: $0.battleTag, status: "Status unavailable", games: [], activity: nil) }
-        snapshotComplete = false
+        // Keep the last confirmed values with their original timestamp.
+        // A connection failure gives us no new information about any friend.
     }
 
     @objc private func refreshFriends() {
@@ -231,11 +258,11 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         let online = filtered.filter { $0.status != "Offline" && $0.status != "Status unavailable" }, away = filtered.filter { $0.status == "Offline" }
         if isLive {
             let onlineCount = rows.filter { $0.status != "Offline" && $0.status != "Status unavailable" }.count
-            summary.stringValue = "\(onlineCount) online · Live"
+            summary.stringValue = "\(onlineCount) online · Live\(snapshotComplete ? "" : " · Partial list")"
         } else if let lastRefresh {
             let time = lastRefresh.formatted(date: .omitted, time: .shortened)
             let onlineCount = rows.filter { $0.status != "Offline" && $0.status != "Status unavailable" }.count
-            summary.stringValue = "\(onlineCount) online · Updated \(time)\(snapshotComplete ? "" : " · Partial list")"
+            summary.stringValue = "\(onlineCount) online at \(time) · Snapshot\(snapshotComplete ? "" : " · Partial list")"
         } else { summary.stringValue = "Connects when opened" }
         if rows.isEmpty {
             addEmpty(model.activeAccount == nil ? "Sign in to see your friends" : (lastRefresh == nil ? "Your friends, alongside your games" : "No friends returned"),

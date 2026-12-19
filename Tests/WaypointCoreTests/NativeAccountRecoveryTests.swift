@@ -1330,3 +1330,18 @@ private func nativeProfileReplies(tag: String? = "Example#1234", owner: UInt64 =
     #expect(methods.map { $0.1 } == [1, 5, 8, 8, 5, 9])
     #expect(Set(methods.map { $0.0 }) == [UInt64(LiveFriendPresence.friendsService), UInt64(LiveFriendPresence.presenceService)])
 }
+
+@Test @MainActor func liveFriendsDoesNotPresentAnUnpopulatedRosterAsLive() async {
+    typealias W = BGSWire
+    let roster = W.bytes(1, W.number(1, 42) + W.text(3, "Example#1234"))
+    let transport = AccountTestTransport([
+        accountFrame(token: 1),
+        accountFrame(token: 2, body: roster),
+        accountFrame(token: 3),
+    ].reduce(Data(), +))
+    var published = false
+    await #expect(throws: NativeGameAccounts.Failure.self) {
+        try await NativeGameAccounts(transport: transport).followFriends { _ in published = true }
+    }
+    #expect(!published)
+}

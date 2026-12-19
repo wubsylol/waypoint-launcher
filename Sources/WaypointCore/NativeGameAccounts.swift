@@ -475,13 +475,36 @@ public final class NativeGameAccounts {
         token: LoginToken, build: UInt64, applicationBuild: UInt64, region: Region,
         onUpdate: @escaping @MainActor ([FriendPresenceRow]) -> Void
     ) async throws {
-        let credential = try await issueApplicationCredential(token: token, build: build, region: region)
-        let client = NativeGameAccounts()
-        client.inspectsAuthenticationContext = true
-        client.usesAuthenticatedClientID = true
-        try await client.withAuthenticatedSession(token: credential, build: applicationBuild, region: region,
-                                                   titleID: 0x417070) {
-            try await client.followFriends(onUpdate: onUpdate)
+        var stage = "authorization"
+        do {
+            let credential = try await issueApplicationCredential(token: token, build: build, region: region)
+            try Task.checkCancellation()
+            let client = NativeGameAccounts()
+            client.inspectsAuthenticationContext = true
+            client.usesAuthenticatedClientID = true
+            stage = "connection"
+            try await client.withAuthenticatedSession(token: credential, build: applicationBuild, region: region,
+                                                       titleID: 0x417070) {
+                stage = "subscription"
+                try await client.followFriends(onUpdate: onUpdate)
+            }
+        } catch {
+            try Task.checkCancellation()
+            var fields: [String: Any] = ["stage": stage]
+            switch error {
+            case FriendSnapshotFailure.requestRejected(let code), PresenceQueryFailure.refused(let code),
+                 ApplicationCredentialFailure.refused(let code), Failure.rejected(let code):
+                fields["reason"] = "refused"
+                fields["status"] = code
+            case Failure.owner, PresenceQueryFailure.identity, AuthenticationContextFailure.missingClientID:
+                fields["reason"] = "identity"
+            case is BGSWire.Failure:
+                fields["reason"] = "invalid_frame"
+            default:
+                fields["reason"] = "connection_ended"
+            }
+            Log.notice(.auth, "friends_feed_failed", nil, fields)
+            throw error
         }
     }
 
@@ -491,13 +514,18 @@ public final class NativeGameAccounts {
         var reloadRoster = true
         var rowsChanged = true
         var lastRows: [FriendPresenceRow]?
+        var sawUsablePresence = false
+        var friendCallbacks = 0
+        var presenceCallbacks = 0
 
         handleFriendsNotification = { service, method, body in
             switch service {
             case LiveFriendPresence.friendsListener:
+                friendCallbacks += 1
                 if method == 1 || method == 2 { reloadRoster = true }
                 return true
             case LiveFriendPresence.presenceListener:
+                presenceCallbacks += 1
                 if method == 1 || method == 2 {
                     try presence.apply(body, initial: method == 1)
                     rowsChanged = true
@@ -506,7 +534,14 @@ public final class NativeGameAccounts {
             default: return false
             }
         }
-        defer { handleFriendsNotification = nil }
+        defer {
+            handleFriendsNotification = nil
+            Log.info(.auth, "friends_feed_ended", nil, [
+                "ready": sawUsablePresence, "friend_callbacks": friendCallbacks,
+                "presence_callbacks": presenceCallbacks, "refused_subscriptions": rejected.count,
+                "cancelled": Task.isCancelled,
+            ])
+        }
         _ = try await call(hash: LiveFriendPresence.friendsService, method: 1, replyKind: .friends)
 
         // Bootstrap already has an authentication deadline. Once live, bound
@@ -561,13 +596,17 @@ public final class NativeGameAccounts {
             try await syncSubscriptions()
             let desired = presence.desirableSubscriptions
             if reloadRoster || desired.subtracting(rejected) != presence.subscribed { continue }
-            deadlineTask?.cancel()
-            deadlineTask = nil
             if rowsChanged {
                 rowsChanged = false
                 try Task.checkCancellation()
                 let rows = presence.rows
-                if rows != lastRows {
+                if !sawUsablePresence, rows.isEmpty || rows.contains(where: { $0.status != "Status unavailable" }) {
+                    sawUsablePresence = true
+                    deadlineTask?.cancel()
+                    deadlineTask = nil
+                    Log.info(.auth, "friends_feed_ready", nil, ["presence_callbacks": presenceCallbacks])
+                }
+                if sawUsablePresence, rows != lastRows {
                     lastRows = rows
                     onUpdate(rows)
                 }
@@ -795,6 +834,9 @@ public final class NativeGameAccounts {
             if try handleFriendsNotification(service, method, body) { return }
         }
         guard hash == 0x9da8116b || hash == 0xecb8b826 else {
+            // A long-lived Friends connection can receive other social
+            // notifications. Only the two subscribed listeners affect it.
+            if loggedIn, handleFriendsNotification != nil { return }
             if recordsDiagnostics { throw SessionDiagnosticFailure.unexpectedCallback(diagnosticStage, service: hash, method: method) }
             throw Failure.unavailable
         }
