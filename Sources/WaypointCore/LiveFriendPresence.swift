@@ -7,6 +7,19 @@ public enum LiveFriendsConnectionFailure: Error {
     case serverDisconnected(UInt64)
 }
 
+public enum BattleNetOwnStatus: String, CaseIterable, Sendable {
+    case online = "Online"
+    case away = "Away"
+    case busy = "Busy"
+    case appearOffline = "Appear Offline"
+}
+
+public enum BattleNetOwnStatusFailure: Error {
+    case unavailable
+    case refused(UInt64)
+    case unconfirmed
+}
+
 /// Connection-scoped friend presence. The view gets labels and titles, never service IDs.
 struct LiveFriendPresence {
     typealias W = BGSWire
@@ -16,6 +29,20 @@ struct LiveFriendPresence {
     static let friendsListener = service("bnet.protocol.friends.v2.client.FriendsListener")
     static let presenceService = service("bnet.protocol.presence.PresenceService")
     static let presenceListener = service("bnet.protocol.presence.v1.PresenceListener")
+
+    // Account presence operations follow OpenBNet's presence v1 update format.
+    static func ownStatusBody(_ status: BattleNetOwnStatus, owner: UInt64, timestamp: UInt64) -> Data {
+        func set(_ field: UInt64, _ value: Data) -> Data {
+            let key = W.number(1, 0x424e) + W.number(2, 1) + W.number(3, field)
+            return W.bytes(2, W.bytes(1, W.bytes(1, key) + W.bytes(2, value)) + W.number(2, 0))
+        }
+        var body = W.bytes(1, Entity.account(owner).encoded)
+        body += set(7, W.number(2, status == .away ? 1 : 0))
+        body += set(11, W.number(2, status == .busy ? 1 : 0))
+        body += set(12, W.number(2, status == .appearOffline ? 1 : 0))
+        if status == .away { body += set(8, W.number(3, timestamp)) }
+        return body
+    }
 
     struct Entity: Hashable {
         let high: UInt64

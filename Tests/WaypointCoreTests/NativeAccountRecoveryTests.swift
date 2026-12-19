@@ -33,6 +33,12 @@ private final class AccountTestTransport: NativeAccountTransport {
         let chunk = Data(input.prefix(min(maximum, 3))); input.removeFirst(chunk.count); return chunk
     }
     func cancel() { cancelled = true; pending?.resume(throwing: cancellationReturnsUnavailable ? NativeGameAccounts.Failure.unavailable : CancellationError()); pending = nil }
+    func deliverFrame(_ frame: Data) throws {
+        let reader = try #require(pending)
+        pending = nil
+        input.append(contentsOf: frame.dropFirst(2))
+        reader.resume(returning: Data(frame.prefix(2)))
+    }
 }
 private func accountFrame(token: UInt64, body: Data = Data(), service: UInt64 = 254, method: UInt64? = nil, hash: UInt32? = nil, clientID: String? = nil) -> Data {
     var h = BGSWire.number(1, service) + BGSWire.number(3, token) + BGSWire.number(5, UInt64(body.count))
@@ -1286,6 +1292,78 @@ private func nativeProfileReplies(tag: String? = "Example#1234", owner: UInt64 =
     #expect(result.onlineGameTitles == ["Battle.net mobile app"])
     let row = FriendPresenceRow(battleTag: nil, status: result.availabilityLabel, games: result.onlineGameTitles.sorted(), activity: nil)
     #expect(!row.isInGame)
+}
+
+@Test(arguments: BattleNetOwnStatus.allCases)
+func ownPresenceUpdateOnlySetsTheSelectedAccountsStatus(_ status: BattleNetOwnStatus) throws {
+    typealias Wire = BGSWire
+    let timestamp: UInt64 = 1_900_000_000_000_000
+    let body = try Wire.decode(LiveFriendPresence.ownStatusBody(status, owner: 77, timestamp: timestamp))
+    #expect(try LiveFriendPresence.Entity(Wire.data(body, 1)) == .account(77))
+    let operations = try #require(body[2])
+    var fields: [UInt64: UInt64] = [:]
+    for operation in operations {
+        guard case .bytes(let bytes) = operation else { throw Wire.Failure.malformed }
+        let outer = try Wire.decode(bytes)
+        let field = try Wire.decode(Wire.data(outer, 1))
+        let key = try Wire.decode(Wire.data(field, 1))
+        let value = try Wire.decode(Wire.data(field, 2))
+        #expect(try Wire.uint(outer, 2) == 0)
+        #expect(try Wire.uint(key, 1) == 0x424e)
+        #expect(try Wire.uint(key, 2) == 1)
+        let number = try Wire.uint(key, 3)
+        #expect(fields[number] == nil)
+        fields[number] = try Wire.uint(value, number == 8 ? 3 : 2)
+    }
+    var expected: [UInt64: UInt64] = [
+        7: status == .away ? 1 : 0,
+        11: status == .busy ? 1 : 0,
+        12: status == .appearOffline ? 1 : 0,
+    ]
+    if status == .away { expected[8] = timestamp }
+    #expect(fields == expected)
+}
+
+@Test @MainActor func ownPresenceReplyDoesNotConsumeAnOutstandingFriendsRosterReply() async throws {
+    let source = AccountTestTransport(applicationIssuanceReplies())
+    let target = AccountTestTransport(
+        accountFrame(token: 0) + accountFrame(token: 1)
+        + accountFrame(token: 99, body: BGSWire.bytes(2, BGSWire.number(1, 123)), service: 0,
+                       method: 1, hash: 0x9da8116b, clientID: "own-status-test")
+        + accountFrame(token: 2) + accountFrame(token: 3), stall: true)
+    var publish: (@MainActor (BattleNetOwnStatus) async throws -> Void)?
+    var ready = false
+    let watcher = Task {
+        try await NativeGameAccounts(transport: source).watchApplicationFriends(token: accountTestToken,
+            build: 70938, applicationBuild: 17986, region: .us,
+            applicationClient: NativeGameAccounts(transport: target),
+            onStatusPublisher: { publish = $0 }) { _ in ready = true }
+    }
+    defer { watcher.cancel() }
+    func waitForReader(afterSends count: Int) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while target.pending == nil || target.sends < count {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+    try await waitForReader(afterSends: 4)
+    #expect(ready)
+    try target.deliverFrame(accountFrame(token: 200, service: 0, method: 2, hash: LiveFriendPresence.friendsListener))
+    try await waitForReader(afterSends: 5)
+    let setStatus = try #require(publish)
+    let setting = Task { try await setStatus(.busy) }
+    defer { setting.cancel() }
+    try await waitForReader(afterSends: 6)
+    try target.deliverFrame(accountFrame(token: 5, clientID: "own-status-test"))
+    try await setting.value
+    try await waitForReader(afterSends: 6)
+    try target.deliverFrame(accountFrame(token: 4))
+    try await waitForReader(afterSends: 6)
+    #expect(!target.cancelled)
+    watcher.cancel()
+    _ = await watcher.result
+    #expect(publish == nil)
 }
 
 @Test @MainActor func liveFriendsAppliesServerUpdatesWithoutPublishingPresence() async throws {

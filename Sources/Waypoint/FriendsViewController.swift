@@ -21,6 +21,11 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     private var lastRefresh: Date?
     private var showsOffline = false
     private let account = NSTextField.label(.body)
+    private let statusMenu = NSPopUpButton(frame: .zero, pullsDown: true)
+    private var publishStatus: (@MainActor (BattleNetOwnStatus) async throws -> Void)?
+    private var lastAcceptedStatus: BattleNetOwnStatus?
+    private var statusTask: Task<Void, Never>?
+    private var statusFeedback: String?
     private let summary = NSTextField.label(.caption1, color: .secondaryLabelColor)
     private let separator = NSBox()
     private let notice = NSTextField(wrappingLabelWithString: "")
@@ -40,6 +45,15 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         account.font = .systemFont(ofSize: 14, weight: .semibold)
         account.lineBreakMode = .byTruncatingTail
         account.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusMenu.menu?.autoenablesItems = false
+        statusMenu.addItem(withTitle: "Status")
+        for status in BattleNetOwnStatus.allCases {
+            let item = NSMenuItem(title: status.rawValue, action: #selector(changeOwnStatus(_:)), keyEquivalent: "")
+            item.target = self
+            statusMenu.menu?.addItem(item)
+        }
+        statusMenu.setAccessibilityLabel("My Battle.net status")
+        statusMenu.isEnabled = false
         refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh friends")
         refresh.bezelStyle = .texturedRounded; refresh.imagePosition = .imageOnly
         refresh.target = self; refresh.action = #selector(refreshFriends)
@@ -48,7 +62,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         reconnect.target = self
         reconnect.action = #selector(reconnectFriends)
         reconnect.isHidden = true
-        let heading = NSStackView(views: [account, NSView(), spinner, reconnect, refresh])
+        let heading = NSStackView(views: [account, statusMenu, NSView(), spinner, reconnect, refresh])
         heading.spacing = 8
         heading.alignment = .centerY
         search.placeholderString = "Search friends"; search.delegate = self
@@ -114,6 +128,42 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         refreshWhenOpened()
     }
 
+    @objc private func changeOwnStatus(_ sender: NSMenuItem) {
+        guard let status = BattleNetOwnStatus(rawValue: sender.title),
+              isLive, publishStatus != nil, statusTask == nil else { return }
+        let generation = liveGeneration
+        statusFeedback = "Updating your status…"
+        statusTask = Task {
+            guard isFriendsOpen, generation == liveGeneration,
+                  let publishStatus, !Task.isCancelled else {
+                if generation == liveGeneration {
+                    statusTask = nil
+                    statusFeedback = nil
+                    render()
+                }
+                return
+            }
+            let feedback: String?
+            do {
+                try await publishStatus(status)
+                guard generation == liveGeneration else { return }
+                if self.publishStatus != nil { lastAcceptedStatus = status }
+                feedback = nil
+            } catch BattleNetOwnStatusFailure.refused(let code) {
+                feedback = "Battle.net declined the status change (\(code))."
+            } catch BattleNetOwnStatusFailure.unavailable {
+                feedback = "Status changes require an active Friends connection."
+            } catch {
+                feedback = "Battle.net didn’t confirm the status change."
+            }
+            guard generation == liveGeneration else { return }
+            statusTask = nil
+            statusFeedback = feedback
+            render()
+        }
+        render()
+    }
+
     private func accountChanged() {
         guard !isDemo else { return }
         let active = model.activeAccount
@@ -166,6 +216,11 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
                     self.notice.stringValue = "Connection dropped. Reconnecting…"
                     self.spinner.startAnimation(nil)
                     self.render()
+                }, onStatusPublisher: { publish in
+                    guard generation == self.liveGeneration else { return }
+                    self.publishStatus = publish
+                    if publish == nil { self.lastAcceptedStatus = nil }
+                    self.render()
                 }) { rows in
                     guard self.isFriendsOpen, generation == self.liveGeneration,
                           self.model.activeAccount?.id == accountID, !Task.isCancelled else { return }
@@ -213,9 +268,13 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
 
     private func stopLive() {
         reconnectAfterStop = false
-        guard liveTask?.isCancelled == false || isLive else { return }
         liveGeneration = UUID()
         liveTask?.cancel()
+        publishStatus = nil
+        lastAcceptedStatus = nil
+        statusTask?.cancel()
+        statusTask = nil
+        statusFeedback = nil
         markLiveUnavailable()
         notice.stringValue = ""
     }
@@ -270,6 +329,11 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     @objc private func toggleOffline() { showsOffline.toggle(); render() }
 
     private func render() {
+        statusMenu.isEnabled = isLive && publishStatus != nil && statusTask == nil
+        statusMenu.itemArray.first?.title = lastAcceptedStatus?.rawValue ?? "Status"
+        for item in statusMenu.itemArray.dropFirst() {
+            item.state = item.title == lastAcceptedStatus?.rawValue ? .on : .off
+        }
         for child in list.arrangedSubviews { list.removeArrangedSubview(child); child.removeFromSuperview() }
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = rows.filter { row in
@@ -286,6 +350,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
             let time = lastRefresh.formatted(date: .omitted, time: .shortened)
             summary.stringValue = "Last updated at \(time)\(coverage)"
         } else { summary.stringValue = "" }
+        if let statusFeedback { summary.stringValue = statusFeedback }
         summary.isHidden = summary.stringValue.isEmpty
         separator.isHidden = summary.isHidden
         if rows.isEmpty {

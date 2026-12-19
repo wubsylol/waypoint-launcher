@@ -218,6 +218,7 @@ final class AppModel {
 
     func watchExperimentalFriends(accountID: String,
                                   onReconnect: @escaping @MainActor () -> Void,
+                                  onStatusPublisher: @escaping @MainActor ((@MainActor (BattleNetOwnStatus) async throws -> Void)?) -> Void,
                                   onUpdate: @escaping @MainActor ([FriendPresenceRow]) -> Void) async throws {
         guard !isSigningIn, !isPreparingToQuit, !experimentalFriendsCleanupUnconfirmed,
               experimentalFriendsWatch == nil else { throw FriendsPanelFailure.unavailable }
@@ -234,7 +235,17 @@ final class AppModel {
                 var readySince: ContinuousClock.Instant?
                 do {
                     try await NativeGameAccounts().watchApplicationFriends(token: access.token,
-                        build: access.gameBuild, applicationBuild: access.appBuild, region: .us) { rows in
+                        build: access.gameBuild, applicationBuild: access.appBuild, region: .us,
+                        onStatusPublisher: { publish in
+                            guard let publish else { onStatusPublisher(nil); return }
+                            onStatusPublisher { status in
+                                guard self.activeAccount?.id == accountID, self.running.isEmpty,
+                                      !self.isSigningIn, !self.isPreparingToQuit else {
+                                    throw BattleNetOwnStatusFailure.unavailable
+                                }
+                                try await publish(status)
+                            }
+                        }) { rows in
                         if readySince == nil { readySince = .now }
                         onUpdate(rows)
                     }

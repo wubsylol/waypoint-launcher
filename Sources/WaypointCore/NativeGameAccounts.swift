@@ -44,6 +44,7 @@ public final class NativeGameAccounts {
     private var frames = 0
     private var lastFrameSent = ContinuousClock.now
     private var handleFriendsNotification: ((UInt32, UInt64, Data) throws -> Bool)?
+    private var pendingOwnStatus: (token: UInt64, reply: AsyncThrowingStream<Void, any Error>.Continuation)?
     private var loggedIn = false
     private var expectedOwner: UInt64 = 0
     private var deadlineTask: Task<Void, Never>?
@@ -474,19 +475,35 @@ public final class NativeGameAccounts {
     /// caller cancels its task to close the connection and its subscriptions.
     public func watchApplicationFriends(
         token: LoginToken, build: UInt64, applicationBuild: UInt64, region: Region,
+        onStatusPublisher: @MainActor ((@MainActor (BattleNetOwnStatus) async throws -> Void)?) -> Void = { _ in },
+        onUpdate: @escaping @MainActor ([FriendPresenceRow]) -> Void
+    ) async throws {
+        try await watchApplicationFriends(token: token, build: build, applicationBuild: applicationBuild,
+            region: region, applicationClient: NativeGameAccounts(),
+            onStatusPublisher: onStatusPublisher, onUpdate: onUpdate)
+    }
+
+    func watchApplicationFriends(
+        token: LoginToken, build: UInt64, applicationBuild: UInt64, region: Region,
+        applicationClient client: NativeGameAccounts,
+        onStatusPublisher: @MainActor ((@MainActor (BattleNetOwnStatus) async throws -> Void)?) -> Void,
         onUpdate: @escaping @MainActor ([FriendPresenceRow]) -> Void
     ) async throws {
         var stage = "authorization"
         do {
             let credential = try await issueApplicationCredential(token: token, build: build, region: region)
             try Task.checkCancellation()
-            let client = NativeGameAccounts()
             client.inspectsAuthenticationContext = true
             client.usesAuthenticatedClientID = true
             stage = "connection"
             try await client.withAuthenticatedSession(token: credential, build: applicationBuild, region: region,
                                                        titleID: 0x417070) {
                 stage = "subscription"
+                onStatusPublisher { [weak client] status in
+                    guard let client else { throw BattleNetOwnStatusFailure.unavailable }
+                    try await client.publishOwnStatus(status)
+                }
+                defer { onStatusPublisher(nil) }
                 try await client.followFriends(onUpdate: onUpdate)
             }
         } catch {
@@ -540,6 +557,7 @@ public final class NativeGameAccounts {
             }
         }
         defer {
+            finishOwnStatus(.failure(BattleNetOwnStatusFailure.unconfirmed))
             handleFriendsNotification = nil
             Log.info(.auth, "friends_feed_ended", nil, [
                 "ready": sawUsablePresence, "friend_callbacks": friendCallbacks,
@@ -635,6 +653,60 @@ public final class NativeGameAccounts {
             }
             let (header, body) = try await receive()
             try notification(header, body)
+        }
+    }
+
+    private func publishOwnStatus(_ status: BattleNetOwnStatus) async throws {
+        try Task.checkCancellation()
+        guard loggedIn, !closed, handleFriendsNotification != nil, pendingOwnStatus == nil,
+              let profile = authenticatedProfile, profile.accountID == String(expectedOwner),
+              let rawIdentity = logonNotificationClientID,
+              let identity = String(data: rawIdentity, encoding: .utf8),
+              !identity.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw BattleNetOwnStatusFailure.unavailable
+        }
+        let token = sequence
+        sequence += 1
+        let timestamp = UInt64(max(0, Date().timeIntervalSince1970) * 1_000_000)
+        let body = LiveFriendPresence.ownStatusBody(status, owner: expectedOwner, timestamp: timestamp)
+        let timeoutTask = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard pendingOwnStatus?.token == token else { return }
+            finishOwnStatus(.failure(BattleNetOwnStatusFailure.unconfirmed))
+            cancel()
+        }
+        defer { timeoutTask.cancel() }
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let (replies, reply) = AsyncThrowingStream<Void, any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            pendingOwnStatus = (token, reply)
+            defer {
+                if pendingOwnStatus?.token == token {
+                    finishOwnStatus(.failure(BattleNetOwnStatusFailure.unconfirmed))
+                    cancel()
+                }
+            }
+            try await send(service: 0, method: 3, token: token, body: body,
+                           hash: LiveFriendPresence.presenceService, clientID: identity)
+            var responses = replies.makeAsyncIterator()
+            guard try await responses.next() != nil else { throw BattleNetOwnStatusFailure.unconfirmed }
+        } onCancel: {
+            Task { @MainActor in
+                guard self.pendingOwnStatus?.token == token else { return }
+                self.finishOwnStatus(.failure(CancellationError()))
+                self.cancel()
+            }
+        }
+    }
+
+    private func finishOwnStatus(_ result: Result<Void, any Error>) {
+        let reply = pendingOwnStatus?.reply
+        pendingOwnStatus = nil
+        switch result {
+        case .success:
+            reply?.yield(())
+            reply?.finish()
+        case .failure(let error): reply?.finish(throwing: error)
         }
     }
 
@@ -818,6 +890,12 @@ public final class NativeGameAccounts {
             let size = try W.uint(header, 5, default: 0)
             guard size <= 1_048_576 else { throw Failure.unavailable }
             let body = try await exact(Int(size))
+            if let pendingOwnStatus, try W.uint(header, 1) == 254, try W.uint(header, 3) == pendingOwnStatus.token {
+                if header[13] != nil, boundedHeaderClientID(header) != logonNotificationClientID { throw Failure.owner }
+                let status = try W.uint(header, 6, default: 0)
+                finishOwnStatus(status == 0 ? .success(()) : .failure(BattleNetOwnStatusFailure.refused(status)))
+                continue
+            }
             if handleFriendsNotification != nil, try await handleFriendsConnectionFrame(header, body: body) { continue }
             return (header, body)
         }
