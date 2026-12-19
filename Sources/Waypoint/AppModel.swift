@@ -216,14 +216,40 @@ final class AppModel {
 
     @ObservationIgnored private var experimentalFriendsWatch: Task<Void, Error>?
 
-    func watchExperimentalFriends(accountID: String, onUpdate: @escaping @MainActor ([FriendPresenceRow]) -> Void) async throws {
+    func watchExperimentalFriends(accountID: String,
+                                  onReconnect: @escaping @MainActor () -> Void,
+                                  onUpdate: @escaping @MainActor ([FriendPresenceRow]) -> Void) async throws {
         guard !isSigningIn, !isPreparingToQuit, !experimentalFriendsCleanupUnconfirmed,
               experimentalFriendsWatch == nil else { throw FriendsPanelFailure.unavailable }
         let watch = Task {
-            let access = try await experimentalFriendsAccess(accountID: accountID)
-            try Task.checkCancellation()
-            try await NativeGameAccounts().watchApplicationFriends(token: access.token,
-                build: access.gameBuild, applicationBuild: access.appBuild, region: .us, onUpdate: onUpdate)
+            let retryDelays: [Duration] = [.seconds(2), .seconds(5), .seconds(15)]
+            var retry = 0
+            while true {
+                try Task.checkCancellation()
+                guard !isSigningIn, !isPreparingToQuit, !experimentalFriendsCleanupUnconfirmed else {
+                    throw FriendsPanelFailure.unavailable
+                }
+                let access = try await experimentalFriendsAccess(accountID: accountID)
+                try Task.checkCancellation()
+                var readySince: ContinuousClock.Instant?
+                do {
+                    try await NativeGameAccounts().watchApplicationFriends(token: access.token,
+                        build: access.gameBuild, applicationBuild: access.appBuild, region: .us) { rows in
+                        if readySince == nil { readySince = .now }
+                        onUpdate(rows)
+                    }
+                    return
+                } catch LiveFriendsConnectionFailure.transportEnded {
+                    try Task.checkCancellation()
+                    if let readySince, ContinuousClock.now - readySince >= .seconds(300) { retry = 0 }
+                    guard readySince != nil || retry > 0, retry < retryDelays.count else {
+                        throw LiveFriendsConnectionFailure.transportEnded
+                    }
+                    onReconnect()
+                    try await Task.sleep(for: retryDelays[retry])
+                    retry += 1
+                }
+            }
         }
         experimentalFriendsWatch = watch
         defer { experimentalFriendsWatch = nil }

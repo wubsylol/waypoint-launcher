@@ -1,9 +1,17 @@
 import Foundation
 
+/// Only a transport drop is automatically retryable. A server-directed
+/// disconnect or service refusal is an explicit end to the connection.
+public enum LiveFriendsConnectionFailure: Error {
+    case transportEnded
+    case serverDisconnected(UInt64)
+}
+
 /// Connection-scoped friend presence. The view gets labels and titles, never service IDs.
 struct LiveFriendPresence {
     typealias W = BGSWire
 
+    static let connectionService: UInt32 = 0x65446991
     static let friendsService = service("bnet.protocol.friends.v2.client.FriendsService")
     static let friendsListener = service("bnet.protocol.friends.v2.client.FriendsListener")
     static let presenceService = service("bnet.protocol.presence.PresenceService")
@@ -20,13 +28,7 @@ struct LiveFriendPresence {
             self.init(high: try W.uint(fields, 1), low: try W.uint(fields, 2))
             guard low != 0 else { throw W.Failure.malformed }
         }
-        var encoded: Data {
-            func fixed(_ field: UInt64, _ value: UInt64) -> Data {
-                var littleEndian = value.littleEndian
-                return W.varint(field << 3 | 1) + withUnsafeBytes(of: &littleEndian) { Data($0) }
-            }
-            return fixed(1, high) + fixed(2, low)
-        }
+        var encoded: Data { W.fixed64(1, high) + W.fixed64(2, low) }
     }
 
     private struct Account {

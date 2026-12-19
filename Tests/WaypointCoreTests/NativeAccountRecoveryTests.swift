@@ -1308,6 +1308,8 @@ private func nativeProfileReplies(tag: String? = "Example#1234", owner: UInt64 =
         accountFrame(token: 3),
         presence(1, entity: game, fields: operation(2, 1, W.number(2, 1))),
         accountFrame(token: 4),
+        accountFrame(token: 77, body: W.fixed64(1, 123) + W.bytes(3, Data([0x42])),
+                     service: 0, method: 3, hash: LiveFriendPresence.connectionService),
         presence(2, entity: account, fields: operation(1, 11, W.number(2, 1))),
         accountFrame(token: 900, service: 0, method: 2, hash: LiveFriendPresence.friendsListener),
         accountFrame(token: 5),
@@ -1315,7 +1317,7 @@ private func nativeProfileReplies(tag: String? = "Example#1234", owner: UInt64 =
     ].reduce(Data(), +))
     let client = NativeGameAccounts(transport: transport)
     var updates: [[FriendPresenceRow]] = []
-    await #expect(throws: NativeGameAccounts.Failure.self) {
+    await #expect(throws: LiveFriendsConnectionFailure.self) {
         try await client.followFriends { updates.append($0) }
     }
 
@@ -1325,10 +1327,17 @@ private func nativeProfileReplies(tag: String? = "Example#1234", owner: UInt64 =
     let methods = try transport.sentPackets.map { packet in
         let headerLength = Int(packet[0]) * 256 + Int(packet[1])
         let header = try W.decode(packet.subdata(in: 2..<(2 + headerLength)))
-        return (try W.uint(header, 11), try W.uint(header, 2))
+        return (try W.uint(header, 11, default: 0), try W.uint(header, 2, default: 0))
     }
-    #expect(methods.map { $0.1 } == [1, 5, 8, 8, 5, 9])
-    #expect(Set(methods.map { $0.0 }) == [UInt64(LiveFriendPresence.friendsService), UInt64(LiveFriendPresence.presenceService)])
+    #expect(methods.map { $0.1 } == [1, 5, 8, 8, 0, 5, 9])
+    let echo = transport.sentPackets[4]
+    let headerLength = Int(echo[0]) * 256 + Int(echo[1])
+    let header = try W.decode(echo.subdata(in: 2..<(2 + headerLength)))
+    let response = try W.decode(Data(echo.dropFirst(2 + headerLength)))
+    #expect(try W.uint(header, 1) == 254)
+    #expect(try W.uint(header, 3) == 77)
+    #expect(try W.uint(response, 1) == 123)
+    #expect(try W.data(response, 2) == Data([0x42]))
 }
 
 @Test @MainActor func liveFriendsDoesNotPresentAnUnpopulatedRosterAsLive() async {
@@ -1340,8 +1349,43 @@ private func nativeProfileReplies(tag: String? = "Example#1234", owner: UInt64 =
         accountFrame(token: 3),
     ].reduce(Data(), +))
     var published = false
-    await #expect(throws: NativeGameAccounts.Failure.self) {
+    await #expect(throws: LiveFriendsConnectionFailure.self) {
         try await NativeGameAccounts(transport: transport).followFriends { _ in published = true }
     }
     #expect(!published)
+}
+
+@Test @MainActor func liveFriendsSendsIdleKeepaliveWithoutWaitingForAReply() async throws {
+    let transport = AccountTestTransport(accountFrame(token: 1) + accountFrame(token: 2), stall: true)
+    let client = NativeGameAccounts(transport: transport)
+    let watcher = Task { try await client.followFriends(keepAliveInterval: .milliseconds(20)) { _ in } }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+    while transport.sends < 3, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    client.cancel()
+    _ = await watcher.result
+
+    try #require(transport.sentPackets.count >= 3)
+    let packet = transport.sentPackets[2]
+    let length = Int(packet[0]) * 256 + Int(packet[1])
+    let header = try BGSWire.decode(packet.subdata(in: 2..<(2 + length)))
+    #expect(try BGSWire.uint(header, 11) == UInt64(LiveFriendPresence.connectionService))
+    #expect(try BGSWire.uint(header, 2) == 5)
+    #expect(try BGSWire.uint(header, 5) == 0)
+}
+
+@Test @MainActor func liveFriendsDistinguishesServerDisconnectFromTransportLoss() async {
+    let disconnect = accountFrame(token: 51, body: BGSWire.number(1, 77), service: 0, method: 4,
+                                  hash: LiveFriendPresence.connectionService)
+    let transport = AccountTestTransport(accountFrame(token: 1) + accountFrame(token: 2) + disconnect)
+    do {
+        try await NativeGameAccounts(transport: transport).followFriends { _ in }
+        Issue.record("Expected the server disconnect to end the feed")
+    } catch LiveFriendsConnectionFailure.serverDisconnected(let reason) {
+        #expect(reason == 77)
+    } catch {
+        Issue.record("The server disconnect was treated as a different failure")
+    }
+    #expect(transport.sends == 2)
 }

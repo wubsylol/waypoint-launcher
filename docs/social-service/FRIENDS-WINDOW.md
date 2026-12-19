@@ -38,8 +38,12 @@ connection. The listener loads the roster, follows friend accounts and their
 active game accounts, and applies server updates in memory. It closes on window
 close, minimize, app hide, account change, or a game launch from Waypoint. A
 dropped connection retains the last confirmed list with its snapshot time.
-Reconnect or reopening the window starts a fresh subscription. The log
-reports connection stages and subscription counts without friend data.
+Reconnect or reopening the window starts a fresh subscription. After a
+transport drop on an established feed, Waypoint also retries with delays of
+2, 5, and 15 seconds while the window remains open. A server-directed
+disconnect or refusal ends automatic retries. The read-only connection
+answers server echoes and sends a keepalive after 60 seconds without outgoing
+traffic. The log reports connection stages and counts without friend data.
 
 The live listener uses the existing saved-login checks and creates no explicit
 desktop presence session. It does not publish the signed-in user's status. If

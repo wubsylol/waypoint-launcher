@@ -42,6 +42,7 @@ public final class NativeGameAccounts {
     private let timeout: Duration
     private var sequence: UInt64 = 1
     private var frames = 0
+    private var lastFrameSent = ContinuousClock.now
     private var handleFriendsNotification: ((UInt32, UInt64, Data) throws -> Bool)?
     private var loggedIn = false
     private var expectedOwner: UInt64 = 0
@@ -498,6 +499,9 @@ public final class NativeGameAccounts {
                 fields["status"] = code
             case Failure.owner, PresenceQueryFailure.identity, AuthenticationContextFailure.missingClientID:
                 fields["reason"] = "identity"
+            case LiveFriendsConnectionFailure.serverDisconnected(let code):
+                fields["reason"] = "server_disconnected"
+                fields["status"] = code
             case is BGSWire.Failure:
                 fields["reason"] = "invalid_frame"
             default:
@@ -508,7 +512,8 @@ public final class NativeGameAccounts {
         }
     }
 
-    func followFriends(onUpdate: @MainActor ([FriendPresenceRow]) -> Void) async throws {
+    func followFriends(keepAliveInterval: Duration = .seconds(60),
+                       onUpdate: @MainActor ([FriendPresenceRow]) -> Void) async throws {
         var presence = LiveFriendPresence()
         var rejected = Set<LiveFriendPresence.Entity>()
         var reloadRoster = true
@@ -542,6 +547,23 @@ public final class NativeGameAccounts {
                 "cancelled": Task.isCancelled,
             ])
         }
+        let keepAlive = Task { [weak self] in
+            do {
+                while let deadline = self?.lastFrameSent.advanced(by: keepAliveInterval) {
+                    try await ContinuousClock().sleep(until: deadline)
+                    guard let self, !self.closed else { return }
+                    guard ContinuousClock.now >= self.lastFrameSent.advanced(by: keepAliveInterval) else { continue }
+                    let token = self.sequence
+                    self.sequence += 1
+                    try await self.send(service: 0, method: 5, token: token, body: Data(),
+                                        hash: LiveFriendPresence.connectionService)
+                    Log.debug(.auth, "friends_feed_keepalive")
+                }
+            } catch {
+                if !Task.isCancelled { self?.cancel() }
+            }
+        }
+        defer { keepAlive.cancel() }
         _ = try await call(hash: LiveFriendPresence.friendsService, method: 1, replyKind: .friends)
 
         // Bootstrap already has an authentication deadline. Once live, bound
@@ -743,34 +765,86 @@ public final class NativeGameAccounts {
         var header = W.number(1, service) + W.number(2, method) + W.number(3, token) + W.number(5, UInt64(body.count))
         if let hash { header += W.fixed32(11, hash) }
         if let clientID { header += W.text(13, clientID) }
-        let frame = Data([UInt8(header.count >> 8), UInt8(header.count & 255)]) + header + body
-        try await transport.send(frame)
+        try await sendFrame(header: header, body: body)
     }
+
+    private func sendFrame(header: Data, body: Data) async throws {
+        try Task.checkCancellation()
+        guard !closed else { throw Failure.unavailable }
+        let frame = Data([UInt8(header.count >> 8), UInt8(header.count & 255)]) + header + body
+        lastFrameSent = .now
+        do {
+            try await transport.send(frame)
+        } catch {
+            try Task.checkCancellation()
+            if handleFriendsNotification != nil { throw LiveFriendsConnectionFailure.transportEnded }
+            throw error
+        }
+    }
+
     private func exact(_ count: Int) async throws -> Data {
         guard count >= 0, count <= 1_048_576 else { throw Failure.unavailable }
         var result = Data()
         while result.count < count {
             try Task.checkCancellation()
-            guard !closed else { throw Failure.unavailable }
-            let chunk = try await transport.read(maximum: count - result.count)
+            guard !closed else {
+                if handleFriendsNotification != nil { throw LiveFriendsConnectionFailure.transportEnded }
+                throw Failure.unavailable
+            }
+            let chunk: Data
+            do {
+                chunk = try await transport.read(maximum: count - result.count)
+            } catch {
+                try Task.checkCancellation()
+                if handleFriendsNotification != nil { throw LiveFriendsConnectionFailure.transportEnded }
+                throw error
+            }
             guard !chunk.isEmpty, chunk.count <= count - result.count else { throw Failure.unavailable }
             result += chunk
         }
         return result
     }
+
     private func receive() async throws -> (W.Message, Data) {
-        if handleFriendsNotification == nil {
-            frames += 1
-            guard frames <= 100 else { throw Failure.unavailable }
+        while true {
+            if handleFriendsNotification == nil {
+                frames += 1
+                guard frames <= 100 else { throw Failure.unavailable }
+            }
+            let prefix = [UInt8](try await exact(2)), length = Int(prefix[0]) * 256 + Int(prefix[1])
+            guard length > 0, length <= 8192 else { throw Failure.unavailable }
+            let header = try W.decode(await exact(length))
+            for field in [1, 2, 3, 5, 6, 9, 11] where header[field] != nil { _ = try W.uint(header, field) }
+            let size = try W.uint(header, 5, default: 0)
+            guard size <= 1_048_576 else { throw Failure.unavailable }
+            let body = try await exact(Int(size))
+            if handleFriendsNotification != nil, try await handleFriendsConnectionFrame(header, body: body) { continue }
+            return (header, body)
         }
-        let prefix = [UInt8](try await exact(2)), length = Int(prefix[0]) * 256 + Int(prefix[1])
-        guard length > 0, length <= 8192 else { throw Failure.unavailable }
-        let header = try W.decode(await exact(length))
-        for field in [1, 2, 3, 5, 6, 9, 11] where header[field] != nil { _ = try W.uint(header, field) }
-        let size = try W.uint(header, 5, default: 0)
-        guard size <= 1_048_576 else { throw Failure.unavailable }
-        return (header, try await exact(Int(size)))
     }
+
+    private func handleFriendsConnectionFrame(_ header: W.Message, body: Data) async throws -> Bool {
+        guard try W.uint(header, 1) == 0,
+              try W.uint(header, 11, default: 0) == UInt64(LiveFriendPresence.connectionService) else { return false }
+        let method = try W.uint(header, 2) & 0x3fff_ffff
+        switch method {
+        case 3:
+            // Reply only to the server's echo on this established connection.
+            let request = try W.decode(body)
+            var reply = Data()
+            if request[1] != nil { reply += W.fixed64(1, try W.uint(request, 1)) }
+            if request[3] != nil { reply += W.bytes(2, try W.data(request, 3)) }
+            let token = try W.uint(header, 3)
+            try await sendFrame(header: W.number(1, 254) + W.number(3, token) + W.number(5, UInt64(reply.count)), body: reply)
+            Log.debug(.auth, "friends_feed_echo_answered")
+            return true
+        case 4:
+            let reason = try W.uint(W.decode(body), 1, default: 0)
+            throw LiveFriendsConnectionFailure.serverDisconnected(reason)
+        default: return false
+        }
+    }
+
     private func call(hash: UInt32, method: UInt64, body: Data = Data(), replyKind: ReplyKind = .native) async throws -> Data {
         let token = sequence; sequence += 1
         if replyKind == .sessionLifecycle {

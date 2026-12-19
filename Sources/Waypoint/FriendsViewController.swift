@@ -148,7 +148,14 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
                 }
             }
             do {
-                try await self.model.watchExperimentalFriends(accountID: accountID) { rows in
+                try await self.model.watchExperimentalFriends(accountID: accountID, onReconnect: {
+                    guard self.isFriendsOpen, generation == self.liveGeneration,
+                          self.model.activeAccount?.id == accountID, !Task.isCancelled else { return }
+                    self.markLiveUnavailable()
+                    self.notice.stringValue = "Connection dropped. Reconnecting…"
+                    self.spinner.startAnimation(nil)
+                    self.render()
+                }) { rows in
                     guard self.isFriendsOpen, generation == self.liveGeneration,
                           self.model.activeAccount?.id == accountID, !Task.isCancelled else { return }
                     self.isLive = true
@@ -174,6 +181,10 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         case let failure as FriendsPanelFailure: failure.message
         case FriendSnapshotFailure.requestRejected(let code), PresenceQueryFailure.refused(let code):
             "Battle.net declined the live subscription (\(code)). You can load a snapshot."
+        case LiveFriendsConnectionFailure.transportEnded:
+            "The live connection ended. Reconnect to update these statuses."
+        case LiveFriendsConnectionFailure.serverDisconnected(let code):
+            "Battle.net closed the live connection (\(code)). You can reconnect or load a snapshot."
         case NativeGameAccounts.Failure.owner:
             "The live connection returned a different account. Reconnect to try again."
         case is BGSWire.Failure:

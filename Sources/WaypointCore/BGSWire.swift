@@ -17,6 +17,10 @@ public enum BGSWire {
     public static func fixed32(_ field: Int, _ value: UInt32) -> Data {
         varint(UInt64(field << 3 | 5)) + Data((0..<4).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) })
     }
+    public static func fixed64(_ field: Int, _ value: UInt64) -> Data {
+        var littleEndian = value.littleEndian
+        return varint(UInt64(field << 3 | 1)) + withUnsafeBytes(of: &littleEndian) { Data($0) }
+    }
     public static func decode(_ data: Data) throws -> Message {
         guard data.count <= 1_048_576 else { throw Failure.oversized }
         let input = Array(data); var index = 0; var result: Message = [:]
