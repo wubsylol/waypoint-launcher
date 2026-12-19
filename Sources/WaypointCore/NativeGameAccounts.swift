@@ -42,6 +42,7 @@ public final class NativeGameAccounts {
     private let timeout: Duration
     private var sequence: UInt64 = 1
     private var frames = 0
+    private var handleFriendsNotification: ((UInt32, UInt64, Data) throws -> Bool)?
     private var loggedIn = false
     private var expectedOwner: UInt64 = 0
     private var deadlineTask: Task<Void, Never>?
@@ -468,6 +469,114 @@ public final class NativeGameAccounts {
         }
     }
 
+    /// Follow the roster and presence on one authenticated connection. The
+    /// caller cancels its task to close the connection and its subscriptions.
+    public func watchApplicationFriends(
+        token: LoginToken, build: UInt64, applicationBuild: UInt64, region: Region,
+        onUpdate: @escaping @MainActor ([FriendPresenceRow]) -> Void
+    ) async throws {
+        let credential = try await issueApplicationCredential(token: token, build: build, region: region)
+        let client = NativeGameAccounts()
+        client.inspectsAuthenticationContext = true
+        client.usesAuthenticatedClientID = true
+        try await client.withAuthenticatedSession(token: credential, build: applicationBuild, region: region,
+                                                   titleID: 0x417070) {
+            try await client.followFriends(onUpdate: onUpdate)
+        }
+    }
+
+    func followFriends(onUpdate: @MainActor ([FriendPresenceRow]) -> Void) async throws {
+        var presence = LiveFriendPresence()
+        var rejected = Set<LiveFriendPresence.Entity>()
+        var reloadRoster = true
+        var rowsChanged = true
+        var lastRows: [FriendPresenceRow]?
+
+        handleFriendsNotification = { service, method, body in
+            switch service {
+            case LiveFriendPresence.friendsListener:
+                if method == 1 || method == 2 { reloadRoster = true }
+                return true
+            case LiveFriendPresence.presenceListener:
+                if method == 1 || method == 2 {
+                    try presence.apply(body, initial: method == 1)
+                    rowsChanged = true
+                }
+                return true
+            default: return false
+            }
+        }
+        defer { handleFriendsNotification = nil }
+        _ = try await call(hash: LiveFriendPresence.friendsService, method: 1, replyKind: .friends)
+
+        // Bootstrap already has an authentication deadline. Once live, bound
+        // requests individually without treating a quiet friends list as an error.
+        func withRequestDeadline<T>(_ operation: () async throws -> T) async throws -> T {
+            if deadlineTask != nil { return try await operation() }
+            let expiry = Task { [weak self] in
+                do { try await Task.sleep(for: self?.timeout ?? .seconds(35)) } catch { return }
+                self?.cancel()
+            }
+            defer { expiry.cancel() }
+            return try await operation()
+        }
+
+        func syncSubscriptions() async throws {
+            let desired = presence.desirableSubscriptions
+            guard desired.count <= 4096 else { throw W.Failure.oversized }
+            rejected.formIntersection(desired)
+            let removed = Array(presence.subscribed.subtracting(desired))
+            let added = Array(desired.subtracting(presence.subscribed).subtracting(rejected))
+            for (removing, entities) in [(true, removed), (false, added)] {
+                for offset in stride(from: 0, to: entities.count, by: 100) {
+                    try Task.checkCancellation()
+                    let batch = Array(entities[offset..<min(offset + 100, entities.count)])
+                    // A presence callback may arrive before the subscription reply.
+                    if !removing { presence.markSubscribed(batch) }
+                    let response = try await withRequestDeadline {
+                        try await call(hash: LiveFriendPresence.presenceService, method: removing ? 9 : 8,
+                            body: LiveFriendPresence.subscriptionBody(batch, removing: removing), replyKind: .presenceQuery)
+                    }
+                    if removing {
+                        presence.markUnsubscribed(batch)
+                    } else {
+                        let refused = try LiveFriendPresence.rejectedEntities(response).intersection(batch)
+                        rejected.formUnion(refused)
+                        presence.markUnsubscribed(Array(refused))
+                    }
+                }
+            }
+        }
+
+        while true {
+            try Task.checkCancellation()
+            if reloadRoster {
+                reloadRoster = false
+                let roster = try await withRequestDeadline {
+                    try await readFriends(protocolVersion: .authenticatedContext, fetchNames: true)
+                }
+                presence.setRoster(roster)
+                rowsChanged = true
+            }
+            try await syncSubscriptions()
+            let desired = presence.desirableSubscriptions
+            if reloadRoster || desired.subtracting(rejected) != presence.subscribed { continue }
+            deadlineTask?.cancel()
+            deadlineTask = nil
+            if rowsChanged {
+                rowsChanged = false
+                try Task.checkCancellation()
+                let rows = presence.rows
+                if rows != lastRows {
+                    lastRows = rows
+                    onUpdate(rows)
+                }
+            }
+            let (header, body) = try await receive()
+            try notification(header, body)
+        }
+    }
+
     /// Experimental friends read using the selected protocol. The explicit
     /// subscription mode closes after its initial snapshot. Does not set presence,
     /// mutate friendships, send messages, or persist returned friend data.
@@ -611,7 +720,10 @@ public final class NativeGameAccounts {
         return result
     }
     private func receive() async throws -> (W.Message, Data) {
-        frames += 1; guard frames <= 100 else { throw Failure.unavailable }
+        if handleFriendsNotification == nil {
+            frames += 1
+            guard frames <= 100 else { throw Failure.unavailable }
+        }
         let prefix = [UInt8](try await exact(2)), length = Int(prefix[0]) * 256 + Int(prefix[1])
         guard length > 0, length <= 8192 else { throw Failure.unavailable }
         let header = try W.decode(await exact(length))
@@ -674,6 +786,13 @@ public final class NativeGameAccounts {
             guard header[13] == nil || context != nil else { throw ApplicationSessionTestFailure.identity }
             try lifecycle.notification(method: method, headerContext: context, data: body)
             return
+        }
+        if let handleFriendsNotification, let service = UInt32(exactly: hash),
+           service == LiveFriendPresence.friendsListener || service == LiveFriendPresence.presenceListener {
+            if usesAuthenticatedClientID, header[13] != nil {
+                guard let actual = boundedHeaderClientID(header), actual == logonNotificationClientID else { throw Failure.owner }
+            }
+            if try handleFriendsNotification(service, method, body) { return }
         }
         guard hash == 0x9da8116b || hash == 0xecb8b826 else {
             if recordsDiagnostics { throw SessionDiagnosticFailure.unexpectedCallback(diagnosticStage, service: hash, method: method) }

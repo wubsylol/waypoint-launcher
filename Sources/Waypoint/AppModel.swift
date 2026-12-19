@@ -205,6 +205,36 @@ final class AppModel {
         guard !isSigningIn, !isPreparingToQuit, !experimentalFriendsCleanupUnconfirmed else { throw FriendsPanelFailure.unavailable }
         isRefreshingExperimentalFriends = true
         defer { isRefreshingExperimentalFriends = false }
+        let access = try await experimentalFriendsAccess(accountID: accountID)
+        let report = try await NativeGameAccounts().applicationFriendsPresenceViewer(token: access.token,
+            build: access.gameBuild, applicationBuild: access.appBuild, region: .us)
+        if report.creationResponseVerified || report.outcome.contains("cleanup unconfirmed") {
+            experimentalFriendsCleanupUnconfirmed = !(report.destroyRequestAccepted && report.destructionCallbackVerified)
+        }
+        return report
+    }
+
+    @ObservationIgnored private var experimentalFriendsWatch: Task<Void, Error>?
+
+    func watchExperimentalFriends(accountID: String, onUpdate: @escaping @MainActor ([FriendPresenceRow]) -> Void) async throws {
+        guard !isSigningIn, !isPreparingToQuit, !experimentalFriendsCleanupUnconfirmed,
+              experimentalFriendsWatch == nil else { throw FriendsPanelFailure.unavailable }
+        let watch = Task {
+            let access = try await experimentalFriendsAccess(accountID: accountID)
+            try Task.checkCancellation()
+            try await NativeGameAccounts().watchApplicationFriends(token: access.token,
+                build: access.gameBuild, applicationBuild: access.appBuild, region: .us, onUpdate: onUpdate)
+        }
+        experimentalFriendsWatch = watch
+        defer { experimentalFriendsWatch = nil }
+        try await withTaskCancellationHandler {
+            try await watch.value
+        } onCancel: {
+            watch.cancel()
+        }
+    }
+
+    private func experimentalFriendsAccess(accountID: String) async throws -> (token: LoginToken, gameBuild: UInt64, appBuild: UInt64) {
         guard activeAccount?.id == accountID else { throw FriendsPanelFailure.accountChanged }
         func hasConflictingClient() -> Bool {
             let processes = RunningProcesses.executables()
@@ -231,12 +261,7 @@ final class AppModel {
         guard activeAccount?.id == accountID else { throw FriendsPanelFailure.accountChanged }
         guard !hasConflictingClient() else { throw FriendsPanelFailure.gamesRunning }
         guard game.buildID > 0, app.buildID > 0, game.region == "us", app.region == "us" else { throw FriendsPanelFailure.unavailable }
-        let report = try await NativeGameAccounts().applicationFriendsPresenceViewer(token: token,
-            build: UInt64(game.buildID), applicationBuild: UInt64(app.buildID), region: .us)
-        if report.creationResponseVerified || report.outcome.contains("cleanup unconfirmed") {
-            experimentalFriendsCleanupUnconfirmed = !(report.destroyRequestAccepted && report.destructionCallbackVerified)
-        }
-        return report
+        return (token, UInt64(game.buildID), UInt64(app.buildID))
     }
 
     private let tokenVault = TokenVault(service: "\(Bundle.main.bundleIdentifier ?? "Waypoint"): Battle.net login tokens")
@@ -1010,6 +1035,7 @@ final class AppModel {
         Log.info(.launch, "requested", nil, ["uid": game.id, "version": game.install.version ?? "?",
                                              "force_sign_in": forceSignIn, "play_as": accountID != nil])
         guard discardDownload(uid: game.id) else { return }
+        experimentalFriendsWatch?.cancel()
         // Public version metadata only, in parallel with launch. Offline checks
         // must not delay authentication or prevent playing. No other title is queried.
         Task { [weak self] in

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Opt-in local viewer row. No IDs; never persisted or included in diagnostics.
-public struct FriendPresenceRow: Sendable {
+public struct FriendPresenceRow: Equatable, Sendable {
     public let battleTag: String?
     public let status: String
     public let games: [String]
@@ -159,7 +159,7 @@ enum PresenceDiagnosticPage {
         return result
     }
 
-    private static func gameName(_ title: UInt64) -> String {
+    static func gameName(_ title: UInt64) -> String {
         switch title {
         case 0x576f57: return "World of Warcraft"
         case 0x46656e: return "Diablo IV"

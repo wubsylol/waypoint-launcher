@@ -1,7 +1,7 @@
 import AppKit
 import WaypointCore
 
-/// Experimental social snapshot refreshed on opening or explicit refresh. No messages or disk cache.
+/// Window-scoped friends subscription with a manual snapshot fallback.
 @MainActor
 final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     #if DEBUG
@@ -13,6 +13,11 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     private var owner: String?
     private var rows: [FriendPresenceRow] = []
     private var task: Task<Void, Never>?
+    private var liveTask: Task<Void, Never>?
+    private var liveGeneration = UUID()
+    private var isFriendsOpen = false
+    private var reconnectAfterStop = false
+    private var isLive = false
     private var lastRefresh: Date?
     private var showsOffline = false
     private let account = NSTextField.label(.caption1, color: .secondaryLabelColor)
@@ -38,7 +43,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh friends")
         refresh.bezelStyle = .texturedRounded; refresh.imagePosition = .imageOnly
         refresh.target = self; refresh.action = #selector(refreshFriends)
-        refresh.toolTip = "Refresh friends. Close Blizzard games on all devices first."
+        refresh.toolTip = "Load a friends snapshot. Close Blizzard games and Battle.net on all devices first."
         refresh.setAccessibilityLabel("Refresh friends")
         let heading = NSStackView(views: [title, badge, NSView(), spinner, refresh]); heading.spacing = 8
         search.placeholderString = "Search friends"; search.delegate = self
@@ -61,7 +66,13 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
             scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
         ])
         view = root
-        observeChanges { [weak self] in self?.accountChanged(); self?.render() }
+        observeChanges { [weak self] in
+            guard let self else { return }
+            self.accountChanged()
+            if !self.model.running.isEmpty { self.stopLive() }
+            self.updateRefreshButton()
+            self.render()
+        }
         if isDemo {
             rows = [
                 FriendPresenceRow(battleTag: "Jaina#1201", status: "Online", games: ["Battle.net app", "Battle.net mobile app", "World of Warcraft"], activity: "Exploring Azeroth"),
@@ -77,26 +88,97 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         render()
     }
 
+    private func updateRefreshButton() {
+        refresh.isEnabled = !isDemo && model.activeAccount != nil && task == nil && liveTask == nil
+            && !model.isSigningIn && !model.experimentalFriendsCleanupUnconfirmed
+    }
+
     private func accountChanged() {
         let active = model.activeAccount
         account.stringValue = active?.displayName ?? "Not signed in"
-        refresh.isEnabled = active != nil && task == nil && !model.isSigningIn && !model.experimentalFriendsCleanupUnconfirmed
-        guard owner != active?.id else { return }
+        guard !isDemo, owner != active?.id else { return }
+        stopLive()
         task?.cancel(); rows = []; lastRefresh = nil; snapshotComplete = false
         owner = active?.id; notice.stringValue = ""; search.stringValue = ""
-        render()
+        if isFriendsOpen, owner != nil, !model.isSigningIn, model.running.isEmpty {
+            isFriendsOpen = false
+            refreshWhenOpened()
+        }
     }
 
-    /// Invoked only when the pop-out becomes open, not on every focus change.
     func refreshWhenOpened() {
         _ = view
-        guard !isDemo, task == nil, !model.isSigningIn,
-              !model.isPreparingToQuit, !model.experimentalFriendsCleanupUnconfirmed else { return }
-        refreshFriends()
+        let alreadyOpen = isFriendsOpen
+        isFriendsOpen = true
+        guard !alreadyOpen, !isDemo, task == nil, let accountID = model.activeAccount?.id,
+              !model.isSigningIn, !model.isPreparingToQuit, !model.experimentalFriendsCleanupUnconfirmed else { return }
+        if liveTask != nil {
+            reconnectAfterStop = true
+            return
+        }
+        let generation = UUID()
+        liveGeneration = generation
+        notice.stringValue = "Connecting to friends…"
+        notice.isHidden = false
+        spinner.startAnimation(nil)
+        liveTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.liveTask = nil
+                self.spinner.stopAnimation(nil)
+                self.updateRefreshButton()
+                self.render()
+                // A close followed by a quick reopen can race transport shutdown.
+                if self.isFriendsOpen, self.reconnectAfterStop {
+                    self.reconnectAfterStop = false
+                    self.isFriendsOpen = false
+                    self.refreshWhenOpened()
+                }
+            }
+            do {
+                try await self.model.watchExperimentalFriends(accountID: accountID) { rows in
+                    guard self.isFriendsOpen, generation == self.liveGeneration,
+                          self.model.activeAccount?.id == accountID, !Task.isCancelled else { return }
+                    self.isLive = true
+                    self.rows = rows
+                    self.snapshotComplete = !rows.contains { $0.status == "Status unavailable" }
+                    self.lastRefresh = Date()
+                    self.notice.stringValue = ""
+                    self.spinner.stopAnimation(nil)
+                    self.render()
+                }
+            } catch {
+                guard generation == self.liveGeneration else { return }
+                self.markLiveUnavailable()
+                self.notice.stringValue = (error as? FriendsPanelFailure)?.message
+                    ?? "Live updates disconnected. Refresh for a snapshot, or reopen Friends to reconnect."
+            }
+        }
+        updateRefreshButton()
+    }
+
+    func stopWatching() {
+        isFriendsOpen = false
+        stopLive()
+    }
+
+    private func stopLive() {
+        reconnectAfterStop = false
+        guard liveTask?.isCancelled == false || isLive else { return }
+        liveGeneration = UUID()
+        liveTask?.cancel()
+        markLiveUnavailable()
+        notice.stringValue = ""
+    }
+
+    private func markLiveUnavailable() {
+        isLive = false
+        rows = rows.map { FriendPresenceRow(battleTag: $0.battleTag, status: "Status unavailable", games: [], activity: nil) }
+        snapshotComplete = false
     }
 
     @objc private func refreshFriends() {
-        guard !isDemo, task == nil, let active = model.activeAccount else { return }
+        guard !isDemo, liveTask == nil, task == nil, let active = model.activeAccount else { return }
         owner = active.id
         refresh.isEnabled = false; spinner.startAnimation(nil)
         // Retain existing rows as an explicitly dated snapshot during refresh.
@@ -106,7 +188,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
             guard let self else { return }
             defer {
                 self.task = nil; self.spinner.stopAnimation(nil)
-                self.refresh.isEnabled = self.model.activeAccount != nil && !self.model.isSigningIn && !self.model.experimentalFriendsCleanupUnconfirmed
+                self.updateRefreshButton()
                 self.render()
             }
             do {
@@ -147,11 +229,14 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         }.sorted(by: FriendPresenceRow.inGameFirst)
         let unknown = filtered.filter { $0.status == "Status unavailable" }
         let online = filtered.filter { $0.status != "Offline" && $0.status != "Status unavailable" }, away = filtered.filter { $0.status == "Offline" }
-        if let lastRefresh {
+        if isLive {
+            let onlineCount = rows.filter { $0.status != "Offline" && $0.status != "Status unavailable" }.count
+            summary.stringValue = "\(onlineCount) online · Live"
+        } else if let lastRefresh {
             let time = lastRefresh.formatted(date: .omitted, time: .shortened)
             let onlineCount = rows.filter { $0.status != "Offline" && $0.status != "Status unavailable" }.count
             summary.stringValue = "\(onlineCount) online · Updated \(time)\(snapshotComplete ? "" : " · Partial list")"
-        } else { summary.stringValue = "Refreshes on opening · Nothing saved on this Mac" }
+        } else { summary.stringValue = "Connects when opened" }
         if rows.isEmpty {
             addEmpty(model.activeAccount == nil ? "Sign in to see your friends" : (lastRefresh == nil ? "Your friends, alongside your games" : "No friends returned"),
                 detail: lastRefresh == nil ? "Refresh to load a private snapshot of statuses and games. Close Blizzard games before refreshing." : "Try refreshing again later.")

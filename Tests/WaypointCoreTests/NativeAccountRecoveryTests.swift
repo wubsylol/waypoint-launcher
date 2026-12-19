@@ -1287,3 +1287,46 @@ private func nativeProfileReplies(tag: String? = "Example#1234", owner: UInt64 =
     let row = FriendPresenceRow(battleTag: nil, status: result.availabilityLabel, games: result.onlineGameTitles.sorted(), activity: nil)
     #expect(!row.isInGame)
 }
+
+@Test @MainActor func liveFriendsAppliesServerUpdatesWithoutPublishingPresence() async throws {
+    typealias W = BGSWire
+    let account = LiveFriendPresence.Entity.account(42)
+    let game = LiveFriendPresence.Entity(high: (2 << 56) | 0x576f57, low: 71)
+    func operation(_ group: UInt64, _ field: UInt64, _ value: Data) -> Data {
+        let key = W.number(1, 0x424e) + W.number(2, group) + W.number(3, field)
+        return W.bytes(2, W.bytes(1, W.bytes(1, key) + W.bytes(2, value)))
+    }
+    func presence(_ method: UInt64, entity: LiveFriendPresence.Entity, fields: Data) -> Data {
+        accountFrame(token: 200 + method, body: W.bytes(2, W.bytes(1, entity.encoded) + fields),
+                     service: 0, method: method, hash: LiveFriendPresence.presenceListener)
+    }
+    let roster = W.bytes(1, W.number(1, account.low) + W.text(3, "Example#1234"))
+    let transport = AccountTestTransport([
+        accountFrame(token: 1),
+        accountFrame(token: 2, body: roster),
+        presence(1, entity: account, fields: operation(1, 3, W.bytes(10, game.encoded))),
+        accountFrame(token: 3),
+        presence(1, entity: game, fields: operation(2, 1, W.number(2, 1))),
+        accountFrame(token: 4),
+        presence(2, entity: account, fields: operation(1, 11, W.number(2, 1))),
+        accountFrame(token: 900, service: 0, method: 2, hash: LiveFriendPresence.friendsListener),
+        accountFrame(token: 5),
+        accountFrame(token: 6),
+    ].reduce(Data(), +))
+    let client = NativeGameAccounts(transport: transport)
+    var updates: [[FriendPresenceRow]] = []
+    await #expect(throws: NativeGameAccounts.Failure.self) {
+        try await client.followFriends { updates.append($0) }
+    }
+
+    #expect(updates.map { $0.first?.status } == ["Online", "Busy", nil])
+    #expect(updates.first?.first?.games == ["World of Warcraft"])
+    #expect(updates.last?.isEmpty == true)
+    let methods = try transport.sentPackets.map { packet in
+        let headerLength = Int(packet[0]) * 256 + Int(packet[1])
+        let header = try W.decode(packet.subdata(in: 2..<(2 + headerLength)))
+        return (try W.uint(header, 11), try W.uint(header, 2))
+    }
+    #expect(methods.map { $0.1 } == [1, 5, 8, 8, 5, 9])
+    #expect(Set(methods.map { $0.0 }) == [UInt64(LiveFriendPresence.friendsService), UInt64(LiveFriendPresence.presenceService)])
+}

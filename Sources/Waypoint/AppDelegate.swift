@@ -56,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        (friendsWindow?.contentViewController as? FriendsViewController)?.stopWatching()
         if model.isRefreshingExperimentalFriends {
             let alert = NSAlert()
             alert.messageText = "Friends is still refreshing"
@@ -173,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// A closed library is let go, views and all; reopening builds a new one.
     func windowWillClose(_ notification: Notification) {
         if notification.object as? NSWindow === friendsWindow {
+            (friendsWindow?.contentViewController as? FriendsViewController)?.stopWatching()
             backgroundServices.setFriendsOpen(false)
         }
         if notification.object as? NSWindow === libraryWindow {
@@ -182,6 +184,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if notification.object as? NSWindow === settingsWindow {
             backgroundServices.setSettingsOpen(false)
         }
+    }
+
+    func applicationDidHide(_ notification: Notification) {
+        (friendsWindow?.contentViewController as? FriendsViewController)?.stopWatching()
+    }
+
+    func applicationDidUnhide(_ notification: Notification) {
+        guard let friendsWindow, friendsWindow.isVisible, !friendsWindow.isMiniaturized else { return }
+        (friendsWindow.contentViewController as? FriendsViewController)?.refreshWhenOpened()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        guard notification.object as? NSWindow === friendsWindow else { return }
+        (friendsWindow?.contentViewController as? FriendsViewController)?.stopWatching()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard notification.object as? NSWindow === friendsWindow else { return }
+        (friendsWindow?.contentViewController as? FriendsViewController)?.refreshWhenOpened()
     }
 
     // MARK: Commands

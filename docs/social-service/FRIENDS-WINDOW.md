@@ -10,13 +10,11 @@ status group, and refresh on opening, plus a refresh button and explicit snapsho
 Monograms and status dots are local drawing, not guessed Blizzard friend avatars.
 Unknown public game codes remain marked as other titles. No messaging controls.
 
-Opening/reopening the window refreshes automatically when no request or other
-sign-in is active. Raising an already-visible window does not repeat the refresh.
-Demo mode, quit preparation and unconfirmed-cleanup lock suppress automatic
-refresh. All refreshes use the saved
-Americas WoW login to obtain a temporary owner-verified App credential, then the
-verified App session lifecycle and fresh friends/presence query. No replacement
-login, typing/read receipt, message, presence publication or subscription is sent.
+The refresh button loads a one-time snapshot when the live connection is
+unavailable. It uses the saved Americas WoW login to obtain a temporary
+owner-verified App credential, then checks the App session lifecycle and
+reads friends and presence. This fallback sends no replacement login,
+messages, status publication or subscription.
 Close Blizzard games and the official launcher on all devices before refreshing.
 Only local conflicting processes can be checked by the app.
 
@@ -32,6 +30,22 @@ Friends refresh shares the existing sign-in/launch busy state. Updates/downloads
 can continue. Visible Friends counts for Dock visibility without causing Settings
 notification/login-service reads. The bundle ID remains io.wubs.waypoint-review.
 Friends has its own frame key; the library retains its existing frame key.
+
+## Live updates in the Friends window
+
+Opening the pop-out now tries a read-only subscription on a single authenticated
+connection. The listener loads the roster, follows friend accounts and their
+active game accounts, and applies server updates in memory. It closes on window
+close, minimize, app hide, account change, or a game launch from Waypoint. A
+dropped connection marks the last list's statuses unavailable. Reopening starts
+a new connection.
+
+The live listener uses the existing saved-login checks and creates no explicit
+desktop presence session. It does not publish the signed-in user's status. If
+the server refuses the subscription, the refresh button still offers the
+existing one-time snapshot, with its original session cleanup checks. Live
+account compatibility and coexistence with the official launcher remain
+untested.
 
 ## Verification
 
@@ -76,7 +90,7 @@ right-side game icons render correctly using cached Hearthstone/WoW/Diablo IV
 artwork. App-only rows have no game artwork or repeated status text. Demo exited
 before replacing the experimental output app; real friend data was not captured.
 
-Refresh-on-open refinement: first open, reopen after closing, deminiaturize, or
+Earlier snapshot refresh-on-open refinement: first open, reopen after closing, deminiaturize, or
 show while the app was hidden requests a refresh through the same guarded path.
 Repeated toolbar clicks while visible do not duplicate it. No focus observer,
 polling timer, queued retry or background refresh is introduced. Game-running
