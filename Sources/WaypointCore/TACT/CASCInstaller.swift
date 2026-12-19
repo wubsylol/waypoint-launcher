@@ -103,14 +103,18 @@ public struct CASCInstaller: Sendable {
     public var config: ProductConfig
     public var versions: VersionService
     public var store: InstallStateStore
-    public var concurrency = 8
+    private static let defaultConcurrency = 32
+    public var concurrency = CASCInstaller.defaultConcurrency
+    private static let storageSession: URLSession = {
+        let configuration = VersionService.defaultSession.configuration
+        configuration.httpMaximumConnectionsPerHost = defaultConcurrency
+        return URLSession(configuration: configuration)
+    }()
     var availableCapacity: @Sendable (URL) throws -> UInt64 = InstallVolume.availableCapacity
     /// Biggest single range request when merging neighbouring blobs.
-    public var maxBatchBytes: UInt64 = 64 << 20
+    public var maxBatchBytes: UInt64 = 8 << 20
     /// Merge blobs separated by at most this much unneeded data.
-    public var maxGapBytes: UInt64 = 512 << 10
-    /// Limit the total unwanted data in an archive request, even when it spans many gaps.
-    private let maxBatchGapBytes: UInt64 = 4 << 20
+    public var maxGapBytes: UInt64 = 64 << 10
 
     public init(product: InstallableProduct, install: ProductInstall, config: ProductConfig,
                 versions: VersionService = VersionService(), store: InstallStateStore = InstallStateStore()) {
@@ -830,17 +834,18 @@ public struct CASCInstaller: Sendable {
             alreadyLive.contains(item.key) || writer.contains(item.key)
         }
 
-        // Compare with the 1 MiB preview against exactly the bytes still needed.
-        let baselineMaxGap: UInt64 = 1 << 20
+        // Compare with the 512 KiB preview against exactly the bytes still needed.
+        let baselineMaxBatch: UInt64 = 64 << 20
+        let baselineMaxGap: UInt64 = 512 << 10
         let (baselineCount, baselineGapBytes): (Int, UInt64)
         do {
-            let baseline = Self.batches(storage, maxBytes: maxBatchBytes, maxGap: baselineMaxGap,
-                                        maxBatchGap: maxBatchGapBytes, skip: isStored)
+            let baseline = Self.batches(storage, maxBytes: baselineMaxBatch, maxGap: baselineMaxGap,
+                                        maxBatchGap: 4 << 20, skip: isStored)
             baselineCount = baseline.count
             baselineGapBytes = baseline.reduce(UInt64(0)) { $0 + $1.gapBytes }
         }
         var stored: UInt64 = 0
-        let batches = Self.batches(storage, maxBytes: maxBatchBytes, maxGap: maxGapBytes, maxBatchGap: maxBatchGapBytes) { item in
+        let batches = Self.batches(storage, maxBytes: maxBatchBytes, maxGap: maxGapBytes) { item in
             guard isStored(item) else { return false }
             stored += item.size
             return true
@@ -850,6 +855,8 @@ public struct CASCInstaller: Sendable {
             "uid": install.uid, "batches": batches.count, "already_stored_bytes": stored,
             "baseline_batches": baselineCount, "baseline_gap_bytes": baselineGapBytes,
             "baseline_max_gap_bytes": baselineMaxGap, "max_gap_bytes": maxGapBytes,
+            "baseline_max_batch_bytes": baselineMaxBatch, "max_batch_bytes": maxBatchBytes,
+            "concurrent_requests": concurrency,
             "planning_ms": (ContinuousClock.now - planningStarted) / .milliseconds(1),
             "planned_gap_bytes": batches.reduce(UInt64(0)) { $0 + $1.gapBytes },
         ])
@@ -880,10 +887,13 @@ public struct CASCInstaller: Sendable {
             Log.notice(.install, "storage_pipeline", nil, fields)
         }
 
+        var bulkCDN = plan.cdn
+        if bulkCDN.session === VersionService.defaultSession { bulkCDN.session = Self.storageSession }
+        let cdn = bulkCDN
         try await Self.downloadAndWrite(batches, concurrency: concurrency) { batch in
             let items = batch.items.map { storage[Int($0)] }
             let archive = batch.archive >= 0 ? plan.archives[Int(batch.archive)] : nil
-            let fetched = try await Self.fetch(items, archive: archive, start: batch.start, end: batch.end, cdn: plan.cdn)
+            let fetched = try await Self.fetch(items, archive: archive, start: batch.start, end: batch.end, cdn: cdn)
             return (batch.gapBytes, fetched)
         } write: { gapBytes, batch in
             fetched += batch.fetchTime
