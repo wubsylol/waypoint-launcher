@@ -20,8 +20,9 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     private var isLive = false
     private var lastRefresh: Date?
     private var showsOffline = false
-    private let account = NSTextField.label(.caption1, color: .secondaryLabelColor)
+    private let account = NSTextField.label(.body)
     private let summary = NSTextField.label(.caption1, color: .secondaryLabelColor)
+    private let separator = NSBox()
     private let notice = NSTextField(wrappingLabelWithString: "")
     private let search = NSSearchField()
     private let refresh = NSButton()
@@ -36,11 +37,9 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
 
     override func loadView() {
         spinner.isDisplayedWhenStopped = false
-        let title = NSTextField(labelWithString: "Friends")
-        title.font = .systemFont(ofSize: 20, weight: .semibold)
-        let badge = NSTextField(labelWithString: "EXPERIMENTAL")
-        badge.font = .systemFont(ofSize: 9, weight: .semibold)
-        badge.textColor = .tertiaryLabelColor
+        account.font = .systemFont(ofSize: 14, weight: .semibold)
+        account.lineBreakMode = .byTruncatingTail
+        account.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh friends")
         refresh.bezelStyle = .texturedRounded; refresh.imagePosition = .imageOnly
         refresh.target = self; refresh.action = #selector(refreshFriends)
@@ -49,18 +48,27 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
         reconnect.target = self
         reconnect.action = #selector(reconnectFriends)
         reconnect.isHidden = true
-        let heading = NSStackView(views: [title, badge, NSView(), spinner, reconnect, refresh]); heading.spacing = 8
+        let heading = NSStackView(views: [account, NSView(), spinner, reconnect, refresh])
+        heading.spacing = 8
+        heading.alignment = .centerY
         search.placeholderString = "Search friends"; search.delegate = self
         notice.font = .systemFont(ofSize: 12); notice.textColor = .secondaryLabelColor
         notice.maximumNumberOfLines = 0
-        list.orientation = .vertical; list.alignment = .leading; list.spacing = 4
+        offline.font = .systemFont(ofSize: 11, weight: .semibold)
+        offline.contentTintColor = .secondaryLabelColor
+        offline.isBordered = false
+        offline.alignment = .left
+        offline.target = self
+        offline.action = #selector(toggleOffline)
+        list.orientation = .vertical; list.alignment = .leading; list.spacing = 3
         list.translatesAutoresizingMaskIntoConstraints = false
         let scroll = NSScrollView(); scroll.documentView = list
         scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
-        let root = NSStackView(views: [heading, account, search, summary, notice, scroll])
+        separator.boxType = .separator
+        let root = NSStackView(views: [heading, search, notice, scroll, separator, summary])
         root.orientation = .vertical; root.alignment = .leading; root.spacing = 10
         root.edgeInsets = NSEdgeInsets(top: 16, left: 14, bottom: 12, right: 14)
-        for child in [heading, account, search, summary, notice, scroll] as [NSView] {
+        for child in [heading, search, notice, scroll, separator, summary] as [NSView] {
             child.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -28).isActive = true
         }
         NSLayoutConstraint.activate([
@@ -78,6 +86,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
             self.render()
         }
         if isDemo {
+            account.stringValue = "Waypoint Demo#1000"
             rows = [
                 FriendPresenceRow(battleTag: "Jaina#1201", status: "Online", games: ["Battle.net app", "Battle.net mobile app", "World of Warcraft"], activity: "Exploring Azeroth"),
                 FriendPresenceRow(battleTag: "Lorath#1202", status: "Busy", games: ["Diablo IV"], activity: "Sanctuary"),
@@ -106,9 +115,11 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     }
 
     private func accountChanged() {
+        guard !isDemo else { return }
         let active = model.activeAccount
         account.stringValue = active?.displayName ?? "Not signed in"
-        guard !isDemo, owner != active?.id else { return }
+        account.toolTip = active?.displayName
+        guard owner != active?.id else { return }
         stopLive()
         task?.cancel(); rows = []; lastRefresh = nil; snapshotComplete = false
         owner = active?.id; notice.stringValue = ""; search.stringValue = ""
@@ -266,31 +277,41 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
                 .contains { $0.localizedCaseInsensitiveContains(query) }
         }.sorted(by: FriendPresenceRow.inGameFirst)
         let unknown = filtered.filter { $0.status == "Status unavailable" }
-        let online = filtered.filter { $0.status != "Offline" && $0.status != "Status unavailable" }, away = filtered.filter { $0.status == "Offline" }
+        let online = filtered.filter { $0.status != "Offline" && $0.status != "Status unavailable" }
+        let offlineRows = filtered.filter { $0.status == "Offline" }
+        let coverage = snapshotComplete ? "" : " · Partial list"
         if isLive {
-            let onlineCount = rows.filter { $0.status != "Offline" && $0.status != "Status unavailable" }.count
-            summary.stringValue = "\(onlineCount) online · Live\(snapshotComplete ? "" : " · Partial list")"
+            summary.stringValue = "Live\(coverage)"
         } else if let lastRefresh {
             let time = lastRefresh.formatted(date: .omitted, time: .shortened)
-            let onlineCount = rows.filter { $0.status != "Offline" && $0.status != "Status unavailable" }.count
-            summary.stringValue = "\(onlineCount) online at \(time) · Snapshot\(snapshotComplete ? "" : " · Partial list")"
-        } else { summary.stringValue = "Connects when opened" }
+            summary.stringValue = "Last updated at \(time)\(coverage)"
+        } else { summary.stringValue = "" }
+        summary.isHidden = summary.stringValue.isEmpty
+        separator.isHidden = summary.isHidden
         if rows.isEmpty {
-            addEmpty(model.activeAccount == nil ? "Sign in to see your friends" : (lastRefresh == nil ? "Your friends, alongside your games" : "No friends returned"),
-                detail: lastRefresh == nil ? "Refresh to load a private snapshot of statuses and games. Close Blizzard games before refreshing." : "Try refreshing again later.")
+            if model.activeAccount == nil {
+                addEmpty("Sign in to see your friends", detail: "Choose a Battle.net account in the Waypoint library.")
+            } else if lastRefresh != nil {
+                addEmpty("No friends returned", detail: "Try refreshing again later.")
+            }
         } else if filtered.isEmpty { addEmpty("No matching friends", detail: "Try a different name or game.") }
         else {
-            addSection("ONLINE", count: online.count)
-            for row in online { addRow(row) }
+            if !online.isEmpty {
+                addSection("Online", count: online.count)
+                for row in online { addRow(row) }
+            }
             if !unknown.isEmpty {
-                addSection("STATUS UNAVAILABLE", count: unknown.count)
+                addSection("Status Unavailable", count: unknown.count)
                 for row in unknown { addRow(row) }
             }
-            offline.title = "\(showsOffline ? "▾" : "▸")  OFFLINE  \(away.count)"
-            offline.font = .systemFont(ofSize: 10, weight: .semibold); offline.contentTintColor = .secondaryLabelColor
-            offline.isBordered = false; offline.alignment = .left; offline.target = self; offline.action = #selector(toggleOffline)
-            add(offline)
-            if showsOffline { for row in away { addRow(row) } }
+            if !offlineRows.isEmpty {
+                if query.isEmpty {
+                    offline.title = "\(showsOffline ? "▾" : "▸")  Offline  \(offlineRows.count)"
+                    offline.setAccessibilityLabel("\(showsOffline ? "Hide" : "Show") \(offlineRows.count) offline friends")
+                    add(offline)
+                } else { addSection("Offline", count: offlineRows.count) }
+                if showsOffline || !query.isEmpty { for row in offlineRows { addRow(row) } }
+            }
         }
         notice.isHidden = notice.stringValue.isEmpty
     }
@@ -300,7 +321,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
     }
     private func addSection(_ title: String, count: Int) {
         let label = NSTextField(labelWithString: "\(title)  \(count)")
-        label.font = .systemFont(ofSize: 10, weight: .semibold); label.textColor = .secondaryLabelColor
+        label.font = .systemFont(ofSize: 11, weight: .semibold); label.textColor = .secondaryLabelColor
         add(label)
     }
     private func addEmpty(_ title: String, detail: String) {
@@ -334,7 +355,7 @@ final class FriendsViewController: NSViewController, NSSearchFieldDelegate {
             text.addArrangedSubview(label); label.widthAnchor.constraint(equalTo: text.widthAnchor).isActive = true
         }
         let stack = NSStackView(views: [avatar, text]); stack.spacing = 10; stack.alignment = .centerY
-        stack.edgeInsets = NSEdgeInsets(top: 9, left: 10, bottom: 9, right: 10)
+        stack.edgeInsets = NSEdgeInsets(top: 7, left: 10, bottom: 7, right: 10)
         if row.isInGame {
             let icon = ProductIconView()
             icon.letter = String(row.visibleTitles.first?.prefix(1) ?? "G")
